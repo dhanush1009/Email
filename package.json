@@ -1,0 +1,16 @@
+{
+  "name": "mailflow-platform",
+  "version": "1.0.0",
+  "description": "MailFlow – Smart Email Automation & Bulk Sender Platform",
+  "private": true,
+  "scripts": {
+    "client": "npm --prefix client run dev",
+    "server": "npm --prefix server run dev",
+    "dev": "concurrently \"npm run server\" \"npm run client\"",
+    "build": "npm --prefix client run build",
+    "start": "npm --prefix server start"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

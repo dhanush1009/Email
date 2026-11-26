@@ -1,0 +1,286 @@
+import React, { useState, useEffect } from 'react';
+import { useSearchParams, Link } from 'react-router-dom';
+import {
+  BarChart3,
+  CheckCircle2,
+  XCircle,
+  Eye,
+  MousePointerClick,
+  MailCheck,
+  Send,
+  Filter,
+  Search,
+  Download,
+  ArrowLeft,
+  RefreshCw,
+  Clock
+} from 'lucide-react';
+import StatCard from '../components/common/StatCard';
+import { analyticsService } from '../services/analyticsService';
+import { campaignService } from '../services/campaignService';
+import { formatDate, formatNumber, formatPercent } from '../utils/formatters';
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend
+} from 'recharts';
+
+const AnalyticsPage = () => {
+  const [searchParams] = useSearchParams();
+  const selectedCampaignId = searchParams.get('campaignId');
+
+  const [campaigns, setCampaigns] = useState([]);
+  const [activeCampaignId, setActiveCampaignId] = useState(selectedCampaignId || '');
+  const [analytics, setAnalytics] = useState(null);
+  const [recipientLogs, setRecipientLogs] = useState([]);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [searchRecipient, setSearchRecipient] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  // Load campaigns list for campaign dropdown
+  useEffect(() => {
+    const fetchCampaigns = async () => {
+      try {
+        const res = await campaignService.getCampaigns();
+        const list = res.campaigns || [];
+        setCampaigns(list);
+        if (!activeCampaignId && list.length > 0) {
+          setActiveCampaignId(list[0]._id || list[0].id);
+        }
+      } catch (err) {
+        console.error('Failed to load campaigns:', err);
+      }
+    };
+    fetchCampaigns();
+  }, []);
+
+  const loadCampaignAnalytics = async () => {
+    if (!activeCampaignId) return;
+    setLoading(true);
+    try {
+      const [analyticsRes, logsRes] = await Promise.all([
+        analyticsService.getCampaignAnalytics(activeCampaignId),
+        analyticsService.getRecipientLogs(activeCampaignId, { status: statusFilter !== 'all' ? statusFilter : undefined, search: searchRecipient })
+      ]);
+      setAnalytics(analyticsRes);
+      setRecipientLogs(logsRes.logs || []);
+    } catch (err) {
+      console.error('Failed to load campaign analytics:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeCampaignId) {
+      loadCampaignAnalytics();
+    }
+  }, [activeCampaignId, statusFilter]);
+
+  const stats = analytics?.stats;
+  const currentCampaign = campaigns.find(c => (c._id || c.id) === activeCampaignId);
+
+  return (
+    <div className="space-y-6">
+      {/* Header Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
+            <span>Campaign Analytics</span>
+            <span className="text-xs px-2.5 py-0.5 rounded-full font-semibold bg-brand-50 text-brand-700 border border-brand-200">
+              Verified Metrics
+            </span>
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-1">
+            Audited delivery statuses, tracking pixel engagement, and recipient logs.
+          </p>
+        </div>
+
+        {/* Campaign Selector Dropdown */}
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <select
+            value={activeCampaignId}
+            onChange={(e) => setActiveCampaignId(e.target.value)}
+            className="px-3.5 py-2 text-xs sm:text-sm font-semibold bg-white border border-slate-300 rounded-xl shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 text-slate-800 max-w-xs"
+          >
+            {campaigns.map((c) => (
+              <option key={c._id || c.id} value={c._id || c.id}>
+                {c.name} ({c.status})
+              </option>
+            ))}
+          </select>
+
+          <button
+            onClick={loadCampaignAnalytics}
+            className="p-2 rounded-xl bg-white border border-slate-200 text-slate-600 hover:text-slate-900 shadow-sm"
+            title="Refresh"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-brand-600' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Stats Grid (Requirement 11: Clear distinction between sent, accepted, delivered, and opened) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <StatCard
+          title="Emails Sent"
+          value={formatNumber(stats?.sent || currentCampaign?.totalRecipients || 0)}
+          icon={Send}
+          color="blue"
+          subtitle="Dispatched from MailFlow"
+        />
+        <StatCard
+          title="SMTP Accepted"
+          value={formatNumber(stats?.accepted || stats?.delivered || 0)}
+          icon={MailCheck}
+          color="brand"
+          subtitle="Accepted by mail server"
+        />
+        <StatCard
+          title="Delivered"
+          value={formatNumber(stats?.delivered || currentCampaign?.deliveredCount || 0)}
+          icon={CheckCircle2}
+          color="emerald"
+          subtitle="Confirmed delivered to inbox"
+        />
+        <StatCard
+          title="Opens"
+          value={formatNumber(stats?.opened || currentCampaign?.openedCount || 0)}
+          icon={Eye}
+          color="purple"
+          subtitle={`${formatPercent(stats?.openRate || 0)} open rate`}
+        />
+        <StatCard
+          title="Failed / Bounced"
+          value={formatNumber(stats?.failed || currentCampaign?.failedCount || 0)}
+          icon={XCircle}
+          color="rose"
+          subtitle="Delivery errors & bounces"
+        />
+      </div>
+
+      {/* Analytics Chart */}
+      <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200/80 shadow-card">
+        <h3 className="text-base font-bold text-slate-900 mb-1">Performance Funnel</h3>
+        <p className="text-xs text-slate-500 mb-4">Volume conversion from queued to opened</p>
+
+        <div className="h-64 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart
+              data={[
+                { name: 'Sent', count: stats?.sent || currentCampaign?.totalRecipients || 0 },
+                { name: 'Accepted', count: stats?.accepted || stats?.delivered || 0 },
+                { name: 'Delivered', count: stats?.delivered || currentCampaign?.deliveredCount || 0 },
+                { name: 'Opened', count: stats?.opened || currentCampaign?.openedCount || 0 },
+                { name: 'Failed', count: stats?.failed || currentCampaign?.failedCount || 0 }
+              ]}
+              margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
+            >
+              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+              <XAxis dataKey="name" stroke="#94a3b8" fontSize={12} />
+              <YAxis stroke="#94a3b8" fontSize={12} />
+              <Tooltip />
+              <Bar dataKey="count" fill="#6366f1" radius={[6, 6, 0, 0]} />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+
+      {/* Recipient-wise Delivery Status Table (Requirement 11) */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-card overflow-hidden">
+        <div className="p-5 border-b border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-slate-900">Recipient Delivery Logs</h3>
+            <p className="text-xs text-slate-500">
+              Audit log with timestamps, open detection, and error messages
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
+            >
+              <option value="all">All Statuses</option>
+              <option value="delivered">Delivered</option>
+              <option value="opened">Opened</option>
+              <option value="failed">Failed / Bounced</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50/70 border-b border-slate-100 text-slate-400 uppercase font-semibold text-[10px] tracking-wider">
+              <tr>
+                <th className="py-3 px-5">Recipient</th>
+                <th className="py-3 px-4">Status</th>
+                <th className="py-3 px-4">Opened At</th>
+                <th className="py-3 px-4">Sent At</th>
+                <th className="py-3 px-5">Delivery Details / Error</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
+              {recipientLogs.length > 0 ? (
+                recipientLogs.map((log) => (
+                  <tr key={log._id || log.id} className="hover:bg-slate-50/80 transition-colors">
+                    <td className="py-3 px-5">
+                      <div className="font-bold text-slate-900">{log.recipientName || 'Contact'}</div>
+                      <div className="text-[11px] text-slate-500">{log.recipientEmail}</div>
+                    </td>
+                    <td className="py-3 px-4">
+                      {log.status === 'opened' ? (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
+                          Opened
+                        </span>
+                      ) : log.status === 'delivered' ? (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          Delivered
+                        </span>
+                      ) : log.status === 'failed' ? (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                          Failed
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                          {log.status || 'Sent'}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-slate-600">
+                      {log.openedAt ? formatDate(log.openedAt, { includeTime: true }) : '—'}
+                    </td>
+                    <td className="py-3 px-4 text-slate-400">
+                      {formatDate(log.sentAt || log.createdAt, { includeTime: true })}
+                    </td>
+                    <td className="py-3 px-5">
+                      {log.errorMessage ? (
+                        <span className="text-rose-600 font-mono text-[11px]">{log.errorMessage}</span>
+                      ) : (
+                        <span className="text-slate-400 text-[11px]">250 2.0.0 OK (Queued mail for delivery)</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={5} className="py-8 text-center text-slate-400 text-xs">
+                    No recipient delivery logs recorded for this campaign yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default AnalyticsPage;

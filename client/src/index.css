@@ -1,0 +1,41 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-slate-50 text-slate-800 font-sans;
+  }
+  
+  /* Custom scrollbar */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #f1f5f9;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #94a3b8;
+  }
+}
+
+.gradient-text {
+  @apply bg-clip-text text-transparent bg-gradient-to-r from-brand-600 via-brand-700 to-accent-600;
+}
+
+.gradient-bg {
+  @apply bg-gradient-to-r from-brand-600 to-accent-600 text-white;
+}
+
+.gradient-bg-subtle {
+  @apply bg-gradient-to-br from-brand-50 via-white to-accent-50;
+}
+
+.card-hover-effect {
+  @apply transition-all duration-200 hover:-translate-y-0.5 hover:shadow-card-hover;
+}

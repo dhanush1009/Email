@@ -1,0 +1,707 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Users,
+  Plus,
+  Upload,
+  Download,
+  Search,
+  Filter,
+  Trash2,
+  Edit2,
+  CheckCircle,
+  AlertCircle,
+  Tag,
+  FolderPlus,
+  FileSpreadsheet,
+  Check,
+  X
+} from 'lucide-react';
+import Modal from '../components/common/Modal';
+import { contactService } from '../services/contactService';
+import { useNotification } from '../context/NotificationContext';
+import { isValidEmail } from '../utils/validators';
+import * as XLSX from 'xlsx';
+
+const ContactsPage = () => {
+  const [contacts, setContacts] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [selectedGroup, setSelectedGroup] = useState('All');
+  const [selectedTag, setSelectedTag] = useState('All');
+
+  // Modal States
+  const [isAddEditModalOpen, setIsAddEditModalOpen] = useState(false);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [isGroupModalOpen, setIsGroupModalOpen] = useState(false);
+  const [editingContact, setEditingContact] = useState(null);
+
+  // Form State
+  const [formData, setFormData] = useState({
+    firstName: '',
+    lastName: '',
+    email: '',
+    company: '',
+    jobTitle: '',
+    phone: '',
+    group: '',
+    tags: '',
+    customFields: ''
+  });
+
+  const [newGroupName, setNewGroupName] = useState('');
+  const [selectedIds, setSelectedIds] = useState(new Set());
+
+  const { success, error, warning } = useNotification();
+
+  const loadData = async () => {
+    setLoading(true);
+    try {
+      const [contactsRes, groupsRes] = await Promise.all([
+        contactService.getContacts({ search, group: selectedGroup !== 'All' ? selectedGroup : undefined }),
+        contactService.getGroups()
+      ]);
+      setContacts(contactsRes.contacts || []);
+      setGroups(groupsRes.groups || []);
+    } catch (err) {
+      console.error('Failed to load contacts:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, [selectedGroup]);
+
+  // Debounced Search
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      loadData();
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const handleOpenAdd = () => {
+    setEditingContact(null);
+    setFormData({
+      firstName: '',
+      lastName: '',
+      email: '',
+      company: '',
+      jobTitle: '',
+      phone: '',
+      group: '',
+      tags: '',
+      customFields: ''
+    });
+    setIsAddEditModalOpen(true);
+  };
+
+  const handleOpenEdit = (contact) => {
+    setEditingContact(contact);
+    setFormData({
+      firstName: contact.firstName || '',
+      lastName: contact.lastName || '',
+      email: contact.email || '',
+      company: contact.company || contact.companyName || '',
+      jobTitle: contact.jobTitle || '',
+      phone: contact.phone || '',
+      group: contact.group || '',
+      tags: Array.isArray(contact.tags) ? contact.tags.join(', ') : '',
+      customFields: contact.customFields ? JSON.stringify(contact.customFields, null, 2) : ''
+    });
+    setIsAddEditModalOpen(true);
+  };
+
+  const handleSaveContact = async (e) => {
+    e.preventDefault();
+    if (!formData.email.trim() || !isValidEmail(formData.email)) {
+      error('Please provide a valid email format.');
+      return;
+    }
+
+    let parsedCustomFields = {};
+    if (formData.customFields.trim()) {
+      try {
+        parsedCustomFields = JSON.parse(formData.customFields);
+      } catch (err) {
+        error('Custom fields must be valid JSON format (e.g. {"tier": "VIP"}).');
+        return;
+      }
+    }
+
+    const payload = {
+      ...formData,
+      tags: formData.tags ? formData.tags.split(',').map((t) => t.trim()).filter(Boolean) : [],
+      customFields: parsedCustomFields
+    };
+
+    try {
+      if (editingContact) {
+        await contactService.updateContact(editingContact._id || editingContact.id, payload);
+        success('Contact updated successfully!');
+      } else {
+        await contactService.createContact(payload);
+        success('Contact added to audience!');
+      }
+      setIsAddEditModalOpen(false);
+      loadData();
+    } catch (err) {
+      error(err.response?.data?.message || 'Failed to save contact.');
+    }
+  };
+
+  const handleDeleteContact = async (id) => {
+    if (!window.confirm('Are you sure you want to delete this contact?')) return;
+    try {
+      await contactService.deleteContact(id);
+      success('Contact deleted.');
+      loadData();
+    } catch (err) {
+      error('Failed to delete contact.');
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.size === 0) return;
+    if (!window.confirm(`Delete ${selectedIds.size} selected contacts?`)) return;
+    try {
+      await contactService.deleteMultipleContacts(Array.from(selectedIds));
+      success(`${selectedIds.size} contacts deleted.`);
+      setSelectedIds(new Set());
+      loadData();
+    } catch (err) {
+      error('Failed to bulk delete contacts.');
+    }
+  };
+
+  const handleCreateGroup = async (e) => {
+    e.preventDefault();
+    if (!newGroupName.trim()) return;
+    try {
+      await contactService.createGroup({ name: newGroupName.trim() });
+      success(`Group "${newGroupName.trim()}" created!`);
+      setNewGroupName('');
+      setIsGroupModalOpen(false);
+      loadData();
+    } catch (err) {
+      error('Failed to create contact group.');
+    }
+  };
+
+  // Export Contacts to CSV
+  const handleExportCSV = () => {
+    if (contacts.length === 0) {
+      warning('No contacts to export.');
+      return;
+    }
+    const exportData = contacts.map((c) => ({
+      'First Name': c.firstName || '',
+      'Last Name': c.lastName || '',
+      'Email': c.email || '',
+      'Company': c.company || c.companyName || '',
+      'Job Title': c.jobTitle || '',
+      'Phone': c.phone || '',
+      'Group': c.group || '',
+      'Tags': Array.isArray(c.tags) ? c.tags.join(';') : '',
+      'Subscribed': c.isUnsubscribed ? 'No' : 'Yes'
+    }));
+
+    const worksheet = XLSX.utils.json_to_sheet(exportData);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Contacts');
+    XLSX.writeFile(workbook, `MailFlow_Contacts_${new Date().toISOString().split('T')[0]}.xlsx`);
+    success('Contacts exported successfully!');
+  };
+
+  // CSV/Excel Import Handler
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const formData = new FormData();
+    formData.append('file', file);
+    if (selectedGroup !== 'All') {
+      formData.append('group', selectedGroup);
+    }
+
+    try {
+      const res = await contactService.importContacts(formData);
+      success(`Imported ${res.imported || 0} contacts! (${res.duplicatesSkipped || 0} duplicates skipped)`);
+      setIsImportModalOpen(false);
+      loadData();
+    } catch (err) {
+      error(err.response?.data?.message || 'Failed to import contacts file.');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
+            Contact Management
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-1">
+            Manage subscriber lists, validate addresses, import CSV/Excel spreadsheets, and organize groups.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedIds.size > 0 && (
+            <button
+              onClick={handleBulkDelete}
+              className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-100 flex items-center gap-1.5 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete ({selectedIds.size})</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => setIsGroupModalOpen(true)}
+            className="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 flex items-center gap-1.5 shadow-sm transition-colors"
+          >
+            <FolderPlus className="w-3.5 h-3.5 text-slate-400" />
+            <span>Manage Groups</span>
+          </button>
+
+          <button
+            onClick={handleExportCSV}
+            className="px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 flex items-center gap-1.5 shadow-sm transition-colors"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-400" />
+            <span>Export</span>
+          </button>
+
+          <button
+            onClick={() => setIsImportModalOpen(true)}
+            className="px-3.5 py-2 rounded-xl bg-brand-50 border border-brand-200 text-brand-700 text-xs font-semibold hover:bg-brand-100 flex items-center gap-1.5 transition-colors"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Import CSV/Excel</span>
+          </button>
+
+          <button
+            onClick={handleOpenAdd}
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-brand-600 to-accent-600 hover:from-brand-700 hover:to-accent-700 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 shadow-md shadow-brand-500/25 transition-all"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Contact</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Filter and Search Bar */}
+      <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-card flex flex-col sm:flex-row items-center justify-between gap-3">
+        <div className="relative w-full sm:w-80">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search by name, email, company..."
+            className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500 text-slate-900"
+          />
+        </div>
+
+        <div className="flex items-center gap-2.5 w-full sm:w-auto">
+          <span className="text-xs font-semibold text-slate-500 shrink-0">Group:</span>
+          <select
+            value={selectedGroup}
+            onChange={(e) => setSelectedGroup(e.target.value)}
+            className="px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 text-slate-700"
+          >
+            <option value="All">All Groups ({contacts.length})</option>
+            {groups.map((g) => (
+              <option key={g._id || g.name} value={g.name}>
+                {g.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Contacts Table */}
+      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-card overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50/70 border-b border-slate-100 text-slate-400 uppercase font-semibold text-[10px] tracking-wider">
+              <tr>
+                <th className="py-3 px-4 w-10">
+                  <input
+                    type="checkbox"
+                    checked={contacts.length > 0 && selectedIds.size === contacts.length}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setSelectedIds(new Set(contacts.map((c) => c._id || c.id)));
+                      } else {
+                        setSelectedIds(new Set());
+                      }
+                    }}
+                    className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                  />
+                </th>
+                <th className="py-3 px-4">Contact</th>
+                <th className="py-3 px-4">Company & Role</th>
+                <th className="py-3 px-4">Group / Tags</th>
+                <th className="py-3 px-4">Status</th>
+                <th className="py-3 px-4">Added</th>
+                <th className="py-3 px-4 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
+              {contacts.length > 0 ? (
+                contacts.map((c) => {
+                  const id = c._id || c.id;
+                  const isChecked = selectedIds.has(id);
+
+                  return (
+                    <tr
+                      key={id}
+                      className={`hover:bg-slate-50/80 transition-colors ${isChecked ? 'bg-brand-50/30' : ''}`}
+                    >
+                      <td className="py-3 px-4">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={(e) => {
+                            const newSet = new Set(selectedIds);
+                            if (e.target.checked) newSet.add(id);
+                            else newSet.delete(id);
+                            setSelectedIds(newSet);
+                          }}
+                          className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                        />
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="font-bold text-slate-900">
+                          {c.firstName || c.lastName ? `${c.firstName || ''} ${c.lastName || ''}`.trim() : 'Unnamed Contact'}
+                        </div>
+                        <div className="text-[11px] text-slate-500">{c.email}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="text-slate-800 font-semibold">{c.company || c.companyName || '—'}</div>
+                        <div className="text-[11px] text-slate-400">{c.jobTitle || '—'}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex flex-wrap gap-1">
+                          {c.group && (
+                            <span className="px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-semibold">
+                              {c.group}
+                            </span>
+                          )}
+                          {Array.isArray(c.tags) &&
+                            c.tags.map((tag, idx) => (
+                              <span key={idx} className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                                #{tag}
+                              </span>
+                            ))}
+                          {!c.group && (!c.tags || c.tags.length === 0) && (
+                            <span className="text-slate-400 text-[11px]">—</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        {c.isUnsubscribed ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                            Unsubscribed
+                          </span>
+                        ) : c.isBounced ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                            Bounced
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            Subscribed
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-slate-400 text-[11px]">
+                        {c.createdAt ? new Date(c.createdAt).toLocaleDateString() : 'Recent'}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            onClick={() => handleOpenEdit(c)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+                            title="Edit contact"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteContact(id)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                            title="Delete contact"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              ) : (
+                <tr>
+                  <td colSpan={7} className="py-12 text-center text-slate-400">
+                    <Users className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                    <span>No contacts found. Click "Add Contact" or "Import CSV" to populate your audience.</span>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Add / Edit Contact Modal */}
+      <Modal
+        isOpen={isAddEditModalOpen}
+        onClose={() => setIsAddEditModalOpen(false)}
+        title={editingContact ? 'Edit Contact' : 'Add New Contact'}
+        subtitle="Configure recipient profile attributes and custom fields for dynamic personalizations"
+      >
+        <form onSubmit={handleSaveContact} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">First Name</label>
+              <input
+                type="text"
+                value={formData.firstName}
+                onChange={(e) => setFormData({ ...formData, firstName: e.target.value })}
+                placeholder="Arun"
+                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Last Name</label>
+              <input
+                type="text"
+                value={formData.lastName}
+                onChange={(e) => setFormData({ ...formData, lastName: e.target.value })}
+                placeholder="Patel"
+                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Email Address <span className="text-rose-500">*</span>
+            </label>
+            <input
+              type="email"
+              required
+              value={formData.email}
+              onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+              placeholder="arun@abctech.io"
+              className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Company Name</label>
+              <input
+                type="text"
+                value={formData.company}
+                onChange={(e) => setFormData({ ...formData, company: e.target.value })}
+                placeholder="ABC Technologies"
+                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Job Title</label>
+              <input
+                type="text"
+                value={formData.jobTitle}
+                onChange={(e) => setFormData({ ...formData, jobTitle: e.target.value })}
+                placeholder="Senior Engineer"
+                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Group</label>
+              <select
+                value={formData.group}
+                onChange={(e) => setFormData({ ...formData, group: e.target.value })}
+                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+              >
+                <option value="">No Group</option>
+                {groups.map((g) => (
+                  <option key={g._id || g.name} value={g.name}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Tags (comma separated)</label>
+              <input
+                type="text"
+                value={formData.tags}
+                onChange={(e) => setFormData({ ...formData, tags: e.target.value })}
+                placeholder="vip, dev, leads2026"
+                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Custom Fields (JSON format)
+            </label>
+            <textarea
+              rows={3}
+              value={formData.customFields}
+              onChange={(e) => setFormData({ ...formData, customFields: e.target.value })}
+              placeholder='{ "tier": "Enterprise", "region": "APAC" }'
+              className="w-full font-mono text-xs p-3 bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+            />
+            <p className="text-[11px] text-slate-400 mt-1">
+              Access in templates using <code>{"{{tier}}"}</code> or <code>{"{{customFields.tier}}"}</code>
+            </p>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setIsAddEditModalOpen(false)}
+              className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="px-4 py-2 text-xs font-semibold bg-brand-600 hover:bg-brand-700 text-white rounded-xl shadow-md shadow-brand-500/20"
+            >
+              {editingContact ? 'Update Contact' : 'Save Contact'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* CSV / Excel Import Modal */}
+      <Modal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        title="Import Contacts from CSV / Excel"
+        subtitle="Batch upload contacts. MailFlow automatically detects duplicates, validates email syntax, and maps columns."
+        maxWidth="max-w-lg"
+      >
+        <div className="space-y-4">
+          <div className="p-4 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/50 hover:bg-slate-50 text-center flex flex-col items-center justify-center cursor-pointer transition-colors relative">
+            <Upload className="w-8 h-8 text-brand-500 mb-2" />
+            <p className="text-xs font-semibold text-slate-800">
+              Click to select or drag and drop your spreadsheet
+            </p>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Supports .csv, .xlsx, .xls
+            </p>
+            <input
+              type="file"
+              accept=".csv, .xlsx, .xls"
+              onChange={handleFileUpload}
+              className="absolute inset-0 opacity-0 cursor-pointer"
+            />
+          </div>
+
+          <div className="bg-brand-50/50 border border-brand-100 rounded-xl p-3 text-xs text-brand-900 space-y-1">
+            <p className="font-semibold">Supported column headers:</p>
+            <p className="text-[11px] text-brand-700 font-mono">
+              email, firstName, lastName, companyName, jobTitle, phone, group, tags
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                // Download sample CSV
+                const sample = 'firstName,lastName,email,companyName,jobTitle,phone\nArun,Patel,arun@abctech.io,ABC Technologies,Platform Lead,+1555234567\nPriya,Sharma,priya@xyzsolutions.com,XYZ Solutions,Director of Eng,+1555987654\n';
+                const blob = new Blob([sample], { type: 'text/csv' });
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'mailflow_sample_import.csv';
+                a.click();
+              }}
+              className="text-xs font-semibold text-brand-600 hover:text-brand-700 flex items-center gap-1"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Download sample CSV template</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsImportModalOpen(false)}
+              className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Group Management Modal */}
+      <Modal
+        isOpen={isGroupModalOpen}
+        onClose={() => setIsGroupModalOpen(false)}
+        title="Manage Contact Groups"
+        subtitle="Organize audiences for targeted campaign blasts"
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <form onSubmit={handleCreateGroup} className="flex gap-2">
+            <input
+              type="text"
+              required
+              value={newGroupName}
+              onChange={(e) => setNewGroupName(e.target.value)}
+              placeholder="e.g. VIP Clients, Campus 2026..."
+              className="flex-1 px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+            />
+            <button
+              type="submit"
+              className="px-4 py-2 text-xs font-semibold bg-brand-600 hover:bg-brand-700 text-white rounded-xl shadow-sm"
+            >
+              Add Group
+            </button>
+          </form>
+
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-60 overflow-y-auto">
+            {groups.length > 0 ? (
+              groups.map((g) => (
+                <div key={g._id || g.name} className="flex items-center justify-between p-3 text-xs">
+                  <span className="font-semibold text-slate-800">{g.name}</span>
+                  <button
+                    onClick={async () => {
+                      if (window.confirm(`Delete group "${g.name}"?`)) {
+                        await contactService.deleteGroup(g._id || g.id);
+                        success('Group deleted.');
+                        loadData();
+                      }
+                    }}
+                    className="text-slate-400 hover:text-rose-600"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))
+            ) : (
+              <div className="p-4 text-center text-xs text-slate-400">
+                No custom groups yet.
+              </div>
+            )}
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+};
+
+export default ContactsPage;
