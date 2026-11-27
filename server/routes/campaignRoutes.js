@@ -11,7 +11,8 @@ import {
   pauseCampaign,
   resumeCampaign,
   sendTestEmail,
-  resendFailed
+  resendFailed,
+  getAudienceSummary
 } from '../controllers/campaignController.js';
 import { authenticateJWT } from '../middleware/auth.js';
 
@@ -20,6 +21,7 @@ const router = express.Router();
 router.use(authenticateJWT);
 
 router.get('/', getCampaigns);
+router.get('/audience-summary', getAudienceSummary);
 router.post('/', createCampaign);
 router.post('/test-send', sendTestEmail);
 

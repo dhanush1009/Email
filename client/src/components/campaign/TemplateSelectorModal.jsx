@@ -48,9 +48,16 @@ const TemplateSelectorModal = ({ isOpen, onClose, onSelectTemplate }) => {
             >
               <div>
                 <div className="flex items-start justify-between gap-2 mb-2">
-                  <span className="text-[11px] font-semibold text-brand-600 bg-brand-50 px-2 py-0.5 rounded-md">
-                    {tmpl.category}
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[11px] font-semibold text-brand-600 bg-brand-50 px-2 py-0.5 rounded-md">
+                      {tmpl.category}
+                    </span>
+                    {tmpl.format === 'text' && (
+                      <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md">
+                        Text Format
+                      </span>
+                    )}
+                  </div>
                   <Sparkles className="w-3.5 h-3.5 text-accent-500 opacity-60" />
                 </div>
                 <h4 className="text-sm font-bold text-slate-900 group-hover:text-brand-600 transition-colors">

@@ -45,8 +45,14 @@ const LivePreviewModal = ({ isOpen, onClose, campaign, contacts = [] }) => {
   const previewContacts = contacts.length > 0 ? contacts : defaultSampleContacts;
   const currentContact = previewContacts[selectedContactIndex] || previewContacts[0];
 
-  const renderedSubject = replaceVariables(campaign?.subject || '', currentContact);
-  const renderedBody = replaceVariables(campaign?.body || '', currentContact);
+  const fallbackGlobals = {
+    senderName: campaign?.senderName || 'Befhue Company',
+    senderEmail: campaign?.senderEmail || 'sdhanush1009@gmail.com'
+  };
+
+  const renderedSubject = replaceVariables(campaign?.subject || '', currentContact, fallbackGlobals);
+  const renderedBody = replaceVariables(campaign?.body || '', currentContact, fallbackGlobals);
+  const isHtml = /<[a-z][\s\S]*>/i.test(renderedBody || '');
 
   return (
     <Modal
@@ -136,10 +142,19 @@ const LivePreviewModal = ({ isOpen, onClose, campaign, contacts = [] }) => {
                   : 'w-full max-w-[650px]'
               }`}
             >
-              <div
-                className="p-5 overflow-auto max-h-[550px]"
-                dangerouslySetInnerHTML={{ __html: renderedBody || '<p style="color:#94a3b8">Email content will appear here...</p>' }}
-              />
+              {isHtml ? (
+                <div
+                  className="p-5 overflow-auto max-h-[550px]"
+                  dangerouslySetInnerHTML={{ __html: renderedBody || '<p style="color:#94a3b8">Email content will appear here...</p>' }}
+                />
+              ) : (
+                <div className="p-6 font-sans text-slate-800 text-[15px] leading-relaxed whitespace-pre-wrap max-h-[550px] overflow-auto">
+                  {renderedBody || <p className="text-slate-400 italic">Email content will appear here...</p>}
+                  <div className="mt-8 pt-4 border-t border-slate-200 text-xs text-slate-400">
+                    Sent with MailFlow &bull; <span className="underline text-slate-500 cursor-pointer">Unsubscribe</span>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

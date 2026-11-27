@@ -19,6 +19,10 @@ import SchedulerPage from './pages/SchedulerPage';
 import AnalyticsPage from './pages/AnalyticsPage';
 import HistoryPage from './pages/HistoryPage';
 import SettingsPage from './pages/SettingsPage';
+import ReplyTrackingPage from './pages/ReplyTrackingPage';
+import FollowUpAutomationPage from './pages/FollowUpAutomationPage';
+import SmartExcelImportPage from './pages/SmartExcelImportPage';
+import EmailVerificationPage from './pages/EmailVerificationPage';
 
 // Protected Route Component
 const ProtectedRoute = ({ children }) => {
@@ -65,10 +69,14 @@ function App() {
             >
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/contacts" element={<ContactsPage />} />
+              <Route path="/email-verification" element={<EmailVerificationPage />} />
               <Route path="/campaigns" element={<CampaignsPage />} />
               <Route path="/campaigns/new" element={<CampaignBuilderPage />} />
               <Route path="/templates" element={<TemplatesPage />} />
               <Route path="/scheduler" element={<SchedulerPage />} />
+              <Route path="/reply-tracking" element={<ReplyTrackingPage />} />
+              <Route path="/follow-ups" element={<FollowUpAutomationPage />} />
+              <Route path="/smart-import" element={<SmartExcelImportPage />} />
               <Route path="/analytics" element={<AnalyticsPage />} />
               <Route path="/history" element={<HistoryPage />} />
               <Route path="/settings" element={<SettingsPage />} />

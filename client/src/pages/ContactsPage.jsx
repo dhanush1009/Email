@@ -14,10 +14,13 @@ import {
   FolderPlus,
   FileSpreadsheet,
   Check,
-  X
+  X,
+  ShieldCheck,
+  RefreshCw
 } from 'lucide-react';
 import Modal from '../components/common/Modal';
 import { contactService } from '../services/contactService';
+import { verificationService } from '../services/verificationService';
 import { useNotification } from '../context/NotificationContext';
 import { isValidEmail } from '../utils/validators';
 import * as XLSX from 'xlsx';
@@ -51,8 +54,25 @@ const ContactsPage = () => {
 
   const [newGroupName, setNewGroupName] = useState('');
   const [selectedIds, setSelectedIds] = useState(new Set());
+  const [reverifyingId, setReverifyingId] = useState(null);
 
-  const { success, error, warning } = useNotification();
+  const { success, error, warning, info } = useNotification();
+
+  const handleReverifyContact = async (contactId) => {
+    setReverifyingId(contactId);
+    try {
+      info('Querying DNS & MX mail servers for deliverability signals...');
+      const res = await verificationService.reverifyContact(contactId);
+      success(res.message || 'Contact verification complete!');
+      setContacts((prev) =>
+        prev.map((c) => (c._id === contactId ? { ...c, ...res.contact } : c))
+      );
+    } catch (err) {
+      error('Failed to reverify contact.');
+    } finally {
+      setReverifyingId(null);
+    }
+  };
 
   const loadData = async () => {
     setLoading(true);
@@ -405,25 +425,57 @@ const ContactsPage = () => {
                         </div>
                       </td>
                       <td className="py-3 px-4">
-                        {c.isUnsubscribed ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
-                            Unsubscribed
-                          </span>
-                        ) : c.isBounced ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                            Bounced
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            Subscribed
-                          </span>
-                        )}
+                        <div className="flex flex-col gap-1 items-start">
+                          {c.isUnsubscribed ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                              Unsubscribed
+                            </span>
+                          ) : c.isBounced ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                              Bounced
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              Subscribed
+                            </span>
+                          )}
+
+                          {/* Email Verification Status Pill */}
+                          {c.verificationStatus === 'Valid' && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300" title={c.verificationReason}>
+                              ✓ Valid MX
+                            </span>
+                          )}
+                          {c.verificationStatus === 'Invalid' && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-100 text-rose-800 border border-rose-300" title={c.verificationReason}>
+                              ✕ Invalid
+                            </span>
+                          )}
+                          {c.verificationStatus === 'Risky' && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300" title={c.verificationReason}>
+                              ⚠ Risky
+                            </span>
+                          )}
+                          {c.verificationStatus === 'Role-Based' && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-blue-100 text-blue-800 border border-blue-300" title={c.verificationReason}>
+                              Role-Based
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-slate-400 text-[11px]">
                         {c.createdAt ? new Date(c.createdAt).toLocaleDateString() : 'Recent'}
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end gap-1">
+                          <button
+                            onClick={() => handleReverifyContact(id)}
+                            disabled={reverifyingId === id}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-brand-600 hover:bg-brand-50 transition-colors"
+                            title="Re-verify email via DNS & MX check"
+                          >
+                            <ShieldCheck className={`w-3.5 h-3.5 ${reverifyingId === id ? 'animate-pulse text-brand-600' : ''}`} />
+                          </button>
                           <button
                             onClick={() => handleOpenEdit(c)}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"

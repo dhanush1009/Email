@@ -4,8 +4,9 @@ import Campaign from '../models/Campaign.js';
 import Contact from '../models/Contact.js';
 import EmailLog from '../models/EmailLog.js';
 import User from '../models/User.js';
-import { emailService } from '../services/emailService.js';
-import { personalizeContent, personalizeSubject } from '../utils/personalize.js';
+import { emailService, isEmailBlockedError } from '../services/emailService.js';
+import { notificationService } from '../services/notificationService.js';
+import { personalizeContent, personalizeSubject, getRawTextContent } from '../utils/personalize.js';
 
 const redisUrl = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
 let isRedisAvailable = false;
@@ -41,7 +42,12 @@ try {
     'mailflow-bulk-email-queue',
     async (job) => {
       const { campaignId, contactId, logId } = job.data;
-      await processSingleEmail(campaignId, contactId, logId);
+      try {
+        await processSingleEmail(campaignId, contactId, logId);
+      } catch (err) {
+        console.error(`[BullMQ Worker Job Error] Failed processing recipient ${contactId} in job ${job.id}:`, err.message);
+        // Do not rethrow unhandled errors so subsequent queue jobs continue smoothly without halting
+      }
     },
     {
       connection,
@@ -83,20 +89,74 @@ export const processSingleEmail = async (campaignId, contactId, logId) => {
     return;
   }
 
-  // 3. Suppression List Check (Unsubscribed or Bounced)
+  // Helper to verify campaign completion
+  const checkCampaignCompletion = async (cId) => {
+    try {
+      const remainingQueued = await EmailLog.countDocuments({
+        campaignId: cId,
+        status: 'queued'
+      });
+      if (remainingQueued === 0) {
+        await Campaign.findByIdAndUpdate(cId, {
+          status: 'completed',
+          completedAt: new Date()
+        });
+        console.log(`[Campaign Engine] Campaign ${cId} marked completed (0 queued remaining).`);
+      }
+    } catch (cErr) {
+      console.warn('[Campaign Engine] Completion check warning:', cErr.message);
+    }
+  };
+
+  // 3. Suppression List & Block List Check (Unsubscribed, Bounced, or Blocked)
   if (contact.isUnsubscribed) {
     emailLog.status = 'failed';
+    emailLog.replyStatus = 'Unsubscribed';
     emailLog.errorMessage = 'Recipient is in suppression list (unsubscribed).';
     await emailLog.save();
     await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
+    await checkCampaignCompletion(campaignId);
+    return;
+  }
+
+  if (contact.isBlocked) {
+    emailLog.status = 'blocked';
+    emailLog.isBlocked = true;
+    emailLog.blockedReason = contact.blockedReason || 'Recipient address was previously blocked by mail server';
+    emailLog.errorMessage = `Recipient previously blocked (${contact.blockedReason || 'Mailbox rejected'}).`;
+    emailLog.replyStatus = 'Bounced';
+    await emailLog.save();
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1, blockedCount: 1 } });
+    await checkCampaignCompletion(campaignId);
     return;
   }
 
   if (contact.isBounced) {
     emailLog.status = 'bounced';
+    emailLog.replyStatus = 'Bounced';
     emailLog.errorMessage = `Recipient previously bounced (${contact.bounceReason || 'Hard bounce'}).`;
     await emailLog.save();
     await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
+    await checkCampaignCompletion(campaignId);
+    return;
+  }
+
+  // 3b. Verification Deliverability Safety Guard (Exclude Invalid and Risky by default)
+  if (contact.verificationStatus === 'Invalid') {
+    emailLog.status = 'failed';
+    emailLog.errorMessage = `Recipient excluded: Invalid email address (${contact.verificationReason || 'Failed verification checks'}).`;
+    await emailLog.save();
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
+    await checkCampaignCompletion(campaignId);
+    return;
+  }
+
+  if (contact.verificationStatus === 'Risky') {
+    emailLog.status = 'failed';
+    emailLog.errorMessage = `Recipient excluded by default: High-risk/disposable address (${contact.verificationReason || 'Flagged as risky'}).`;
+    await emailLog.save();
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
+    await checkCampaignCompletion(campaignId);
     return;
   }
 
@@ -120,6 +180,13 @@ export const processSingleEmail = async (campaignId, contactId, logId) => {
     baseUrl
   });
 
+  const rawText = getRawTextContent({
+    template: campaign.body,
+    contact,
+    campaign,
+    baseUrl
+  });
+
   try {
     const fromAddress = `"${campaign.senderName}" <${campaign.senderEmail}>`;
 
@@ -128,43 +195,102 @@ export const processSingleEmail = async (campaignId, contactId, logId) => {
       to: contact.email,
       subject: personalizedSubject,
       html: personalizedBody,
+      text: rawText,
       replyTo: campaign.replyTo || undefined,
       smtpSettings
     });
 
-    // Mark as delivered
+    // Mark as delivered and set reply/follow-up tracking
     emailLog.status = 'delivered';
+    emailLog.replyStatus = 'Waiting for Reply';
     emailLog.deliveredAt = new Date();
     emailLog.sentAt = new Date();
     emailLog.smtpMessageId = result.messageId;
+    emailLog.companyName = contact.companyName || contact.company || '';
+
+    // Schedule automatic follow-up (default 48 hours = 2 days)
+    if (campaign.followUpConfig?.enabled !== false) {
+      const waitHours = Number(campaign.followUpConfig?.waitHours) || 48;
+      emailLog.nextFollowUpDate = new Date(Date.now() + waitHours * 3600 * 1000);
+    }
+
+    // Record initial message in conversation history
+    if (!emailLog.conversationHistory) emailLog.conversationHistory = [];
+    emailLog.conversationHistory.push({
+      type: 'outbound_initial',
+      sender: campaign.senderEmail,
+      recipient: contact.email,
+      subject: personalizedSubject,
+      body: personalizedBody,
+      timestamp: new Date(),
+      messageId: result.messageId
+    });
+
     await emailLog.save();
 
     await Campaign.findByIdAndUpdate(campaignId, {
-      $inc: { deliveredCount: 1, sentCount: 1 }
+      $inc: {
+        deliveredCount: 1,
+        sentCount: 1,
+        waitingReplyCount: 1,
+        followUpScheduledCount: campaign.followUpConfig?.enabled !== false ? 1 : 0
+      }
     });
 
-    // Check if all logs for this campaign are delivered/failed, and if so mark campaign completed
-    const remainingQueued = await EmailLog.countDocuments({
-      campaignId,
-      status: 'queued'
-    });
-    if (remainingQueued === 0) {
+    await checkCampaignCompletion(campaignId);
+  } catch (err) {
+    const isBlocked = isEmailBlockedError(err);
+
+    if (isBlocked) {
+      const blockReason = err.message || err.response || 'Recipient rejected/blocked by mail server (SMTP 550 Blocked)';
+      console.error(`[Delivery BLOCKED] 🚨 Email to ${contact.email} was blocked:`, blockReason);
+
+      emailLog.status = 'blocked';
+      emailLog.isBlocked = true;
+      emailLog.blockedReason = blockReason;
+      emailLog.blockedAt = new Date();
+      emailLog.errorMessage = blockReason;
+      emailLog.replyStatus = 'Bounced';
+      await emailLog.save();
+
+      // Flag contact as blocked so future sends skip this address automatically
+      contact.isBlocked = true;
+      contact.isBounced = true;
+      contact.bounceReason = blockReason;
+      await contact.save().catch(() => {});
+
       await Campaign.findByIdAndUpdate(campaignId, {
-        status: 'completed',
-        completedAt: new Date()
+        $inc: { failedCount: 1, blockedCount: 1 }
+      });
+
+      // SUDDEN NOTIFICATION: Real-time SSE browser push + DB record + Alert email
+      notificationService.notifyEmailBlocked({
+        userId: campaign.userId,
+        campaignId: campaign._id,
+        campaignName: campaign.name,
+        recipientEmail: contact.email,
+        reason: blockReason,
+        details: err.stack || err.message
+      }).catch(notifErr => {
+        console.warn('[EmailQueue] Notification dispatch warning:', notifErr.message);
+      });
+
+      console.log(`[Continuous Delivery] Recipient ${contact.email} blocked. CONTINUING remaining campaign emails without interruption...`);
+    } else {
+      console.error(`[Delivery Error] Failed sending to ${contact.email}:`, err.message);
+
+      emailLog.status = 'failed';
+      emailLog.errorMessage = err.message || 'SMTP transmission error';
+      emailLog.retryCount = (emailLog.retryCount || 0) + 1;
+      await emailLog.save();
+
+      await Campaign.findByIdAndUpdate(campaignId, {
+        $inc: { failedCount: 1 }
       });
     }
-  } catch (err) {
-    console.error(`[Delivery Error] Failed sending to ${contact.email}:`, err.message);
 
-    emailLog.status = 'failed';
-    emailLog.errorMessage = err.message || 'SMTP transmission error';
-    emailLog.retryCount = (emailLog.retryCount || 0) + 1;
-    await emailLog.save();
-
-    await Campaign.findByIdAndUpdate(campaignId, {
-      $inc: { failedCount: 1 }
-    });
+    // Always check for completion so failed/blocked last emails don't leave campaign stuck
+    await checkCampaignCompletion(campaignId);
   }
 };
 
@@ -172,7 +298,7 @@ export const processSingleEmail = async (campaignId, contactId, logId) => {
  * Resilient In-Memory Queue processor for when Redis is not running
  */
 const runInMemoryBatchQueue = async (campaignId, recipientList) => {
-  console.log(`[Batch Processor] Processing ${recipientList.length} recipients in controlled batches...`);
+  console.log(`[Batch Processor] Processing ${recipientList.length} recipients in controlled batches with continuous delivery...`);
   
   const batchSize = 10;
   const delayBetweenBatches = 800; // 800ms delay between batches
@@ -187,8 +313,16 @@ const runInMemoryBatchQueue = async (campaignId, recipientList) => {
       return;
     }
 
+    // Process batch concurrently, safely catching each item so ONE error NEVER stops the rest!
     await Promise.all(
-      batch.map(item => processSingleEmail(campaignId, item.contactId, item.logId))
+      batch.map(async (item) => {
+        try {
+          await processSingleEmail(campaignId, item.contactId, item.logId);
+        } catch (itemErr) {
+          console.error(`[Batch Worker Exception] Recipient ${item.contactId} error:`, itemErr.message);
+          // Catch error cleanly so the other emails in this batch and next batches keep sending!
+        }
+      })
     );
 
     if (i + batchSize < recipientList.length) {
@@ -196,12 +330,12 @@ const runInMemoryBatchQueue = async (campaignId, recipientList) => {
     }
   }
 
-  // Mark campaign completed
+  // Final check to mark campaign completed
   await Campaign.findByIdAndUpdate(campaignId, {
     status: 'completed',
     completedAt: new Date()
   });
-  console.log(`[Batch Processor] Campaign ${campaignId} completed!`);
+  console.log(`[Batch Processor] Campaign ${campaignId} completed! All available recipients processed.`);
 };
 
 /**
@@ -216,8 +350,14 @@ export const dispatchCampaign = async (campaignId) => {
   campaign.sentAt = new Date();
   await campaign.save();
 
-  // Find recipients based on campaign settings
-  let contactQuery = { userId: campaign.userId };
+  // Find recipients based on campaign settings, excluding suppressed and invalid addresses by default
+  let contactQuery = {
+    userId: campaign.userId,
+    isUnsubscribed: false,
+    isBounced: false,
+    isBlocked: { $ne: true },
+    verificationStatus: { $nin: ['Invalid', 'Risky'] }
+  };
 
   if (campaign.recipientType === 'group' && campaign.group) {
     contactQuery.group = campaign.group;
@@ -237,9 +377,14 @@ export const dispatchCampaign = async (campaignId) => {
 
   // Create EmailLog entries with duplicate prevention
   const queuePayloads = [];
+  const seenEmails = new Set();
 
   for (const contact of contacts) {
-    let log = await EmailLog.findOne({ campaignId: campaign._id, recipientEmail: contact.email });
+    const cleanEmail = String(contact.email || '').toLowerCase().trim();
+    if (!cleanEmail || seenEmails.has(cleanEmail)) continue;
+    seenEmails.add(cleanEmail);
+
+    let log = await EmailLog.findOne({ campaignId: campaign._id, recipientEmail: cleanEmail });
 
     if (!log) {
       log = await EmailLog.create({

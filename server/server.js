@@ -14,6 +14,10 @@ import campaignRoutes from './routes/campaignRoutes.js';
 import templateRoutes from './routes/templateRoutes.js';
 import analyticsRoutes from './routes/analyticsRoutes.js';
 import trackingRoutes from './routes/trackingRoutes.js';
+import replyRoutes from './routes/replyRoutes.js';
+import smartImportRoutes from './routes/smartImportRoutes.js';
+import verificationRoutes from './routes/verificationRoutes.js';
+import notificationRoutes from './routes/notificationRoutes.js';
 import { initScheduler } from './jobs/cronScheduler.js';
 import { seedInitialData } from './utils/seeder.js';
 
@@ -54,6 +58,10 @@ app.use('/api/contacts', contactRoutes);
 app.use('/api/campaigns', campaignRoutes);
 app.use('/api/templates', templateRoutes);
 app.use('/api/analytics', analyticsRoutes);
+app.use('/api/replies', replyRoutes);
+app.use('/api/smart-import', smartImportRoutes);
+app.use('/api/verify', verificationRoutes);
+app.use('/api/notifications', notificationRoutes);
 app.use('/api', trackingRoutes);
 
 // Health check endpoint

@@ -127,6 +127,16 @@ export const emailService = {
         console.log(`[Deliverability Sandbox] Preview email sent to ${to}: ${previewUrl}`);
       }
 
+      // Check if recipient was rejected/blocked by SMTP server even without throwing
+      if (info.rejected && info.rejected.length > 0 && info.rejected.includes(to)) {
+        const rejectErr = new Error(`Recipient ${to} was blocked/rejected by mail server (SMTP 550)`);
+        rejectErr.isBlocked = true;
+        rejectErr.recipient = to;
+        rejectErr.response = info.response || 'Recipient rejected';
+        rejectErr.responseCode = 550;
+        throw rejectErr;
+      }
+
       return {
         messageId: info.messageId,
         accepted: info.accepted || [to],
@@ -134,6 +144,12 @@ export const emailService = {
         previewUrl
       };
     } catch (sendErr) {
+      // If error is already classified as blocked, rethrow immediately
+      if (isEmailBlockedError(sendErr)) {
+        sendErr.isBlocked = true;
+        throw sendErr;
+      }
+
       // If custom SMTP threw an auth error, fallback to sandbox so delivery is not blocked during demos
       if (sendErr.message && sendErr.message.includes('Authentication failed')) {
         console.warn(`[SMTP Fallback] ${sendErr.message} - Delivering via Ethereal sandbox for ${to}...`);
@@ -158,4 +174,30 @@ export const emailService = {
     const transporter = await createTransporter(smtpSettings);
     return transporter.verify();
   }
+};
+
+/**
+ * Helper to identify if an error represents a blocked, blacklisted, or rejected email address
+ */
+export const isEmailBlockedError = (err) => {
+  if (!err) return false;
+  if (err.isBlocked) return true;
+  const msg = (err.message || '').toLowerCase();
+  const response = (err.response || '').toLowerCase();
+  const code = String(err.responseCode || err.code || '');
+
+  // 5xx SMTP permanent rejection codes (550 Mailbox unavailable, 554 Transaction failed, etc.)
+  if (code.startsWith('55') || code === '501' || code === '502' || code === '503' || code === '504' || code === 'EENVELOPE') {
+    return true;
+  }
+
+  // Keywords indicating mail was blocked, rejected, blacklisted, spam, or recipient policy prohibited
+  const blockKeywords = [
+    'block', 'blocked', 'blacklist', 'spam', 'policy', 'rejected', 'rejection',
+    'prohibited', 'mailbox unavailable', 'user unknown', 'address rejected',
+    'relay denied', 'reputation', 'access denied', 'denied', 'quota exceeded',
+    'account disabled', 'undeliverable', 'spamhaus', 'barracuda', 'dmarc', '550', '554'
+  ];
+
+  return blockKeywords.some(keyword => msg.includes(keyword) || response.includes(keyword));
 };

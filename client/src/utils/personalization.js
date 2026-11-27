@@ -8,6 +8,7 @@ export const STANDARD_VARIABLES = [
   { key: 'lastName', label: 'Last Name', example: 'Patel', description: "Recipient's last name" },
   { key: 'companyName', label: 'Company Name', example: 'ABC Technologies', description: "Recipient's company" },
   { key: 'email', label: 'Email Address', example: 'arun@example.com', description: "Recipient's email address" },
+  { key: 'senderName', label: 'Sender Name', example: 'Befhue Company', description: 'Your business or sender name' },
   { key: 'jobTitle', label: 'Job Title / Role', example: 'Senior Engineer', description: "Recipient's professional title" },
   { key: 'phone', label: 'Phone Number', example: '+1 (555) 234-5678', description: "Recipient's phone" },
   { key: 'city', label: 'City', example: 'San Francisco', description: "Recipient's city location" },
@@ -31,6 +32,12 @@ export const replaceVariables = (template = '', contact = {}, fallbackGlobals = 
     }
     if (key === 'unsubscribeUrl') {
       return contact.unsubscribeUrl || '#unsubscribe';
+    }
+    if (key === 'senderName') {
+      return contact.senderName || fallbackGlobals.senderName || fallback || 'Our Team';
+    }
+    if (key === 'senderEmail') {
+      return contact.senderEmail || fallbackGlobals.senderEmail || fallback || '';
     }
 
     // Check direct contact fields

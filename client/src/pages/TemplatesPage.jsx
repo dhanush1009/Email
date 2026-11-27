@@ -59,6 +59,7 @@ const TemplatesPage = () => {
 
   const categories = [
     'All',
+    'Video Editing Pitch',
     'Welcome Emails',
     'Internship Invitations',
     'Job Recruitment',
@@ -213,9 +214,16 @@ const TemplatesPage = () => {
           >
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="text-[11px] font-semibold text-brand-700 bg-brand-50 border border-brand-200/60 px-2 py-0.5 rounded-md">
-                  {tmpl.category || 'General'}
-                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[11px] font-semibold text-brand-700 bg-brand-50 border border-brand-200/60 px-2 py-0.5 rounded-md">
+                    {tmpl.category || 'General'}
+                  </span>
+                  {tmpl.format === 'text' && (
+                    <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md">
+                      Text Format
+                    </span>
+                  )}
+                </div>
                 <Sparkles className="w-4 h-4 text-accent-500" />
               </div>
 

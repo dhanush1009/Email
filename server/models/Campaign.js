@@ -93,11 +93,91 @@ const campaignSchema = new mongoose.Schema(
       type: Number,
       default: 0
     },
+    blockedCount: {
+      type: Number,
+      default: 0
+    },
     sentAt: {
       type: Date
     },
     completedAt: {
       type: Date
+    },
+
+    // Automated Follow-up Configuration
+    followUpConfig: {
+      enabled: {
+        type: Boolean,
+        default: true
+      },
+      waitHours: {
+        type: Number,
+        default: 48 // 48 hours = 2 days
+      },
+      maxFollowUps: {
+        type: Number,
+        default: 2
+      },
+      isPaused: {
+        type: Boolean,
+        default: false
+      },
+      sequences: [
+        {
+          stepNumber: {
+            type: Number,
+            default: 1
+          },
+          delayHours: {
+            type: Number,
+            default: 48
+          },
+          subject: {
+            type: String,
+            default: 'Following Up – {{originalSubject}}'
+          },
+          body: {
+            type: String,
+            default: 'Hi {{firstName}},\n\nI wanted to follow up on my previous email regarding {{companyName}}.\n\nI would appreciate hearing your thoughts whenever you have a chance.\n\nBest Regards,\n{{senderName}}'
+          }
+        },
+        {
+          stepNumber: {
+            type: Number,
+            default: 2
+          },
+          delayHours: {
+            type: Number,
+            default: 48
+          },
+          subject: {
+            type: String,
+            default: 'Quick check-in regarding {{companyName}}'
+          },
+          body: {
+            type: String,
+            default: 'Hi {{firstName}},\n\nJust floating this to the top of your inbox in case it got buried. Let me know if you would like more details or if another time works better.\n\nWarmly,\n{{senderName}}'
+          }
+        }
+      ]
+    },
+
+    // Reply and Follow-up Metrics
+    replyCount: {
+      type: Number,
+      default: 0
+    },
+    waitingReplyCount: {
+      type: Number,
+      default: 0
+    },
+    followUpScheduledCount: {
+      type: Number,
+      default: 0
+    },
+    followUpSentCount: {
+      type: Number,
+      default: 0
     }
   },
   {
@@ -107,5 +187,6 @@ const campaignSchema = new mongoose.Schema(
 
 campaignSchema.index({ userId: 1, status: 1 });
 campaignSchema.index({ status: 1, scheduledAt: 1 });
+campaignSchema.index({ 'followUpConfig.enabled': 1 });
 
 export default mongoose.model('Campaign', campaignSchema);

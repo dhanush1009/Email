@@ -30,6 +30,11 @@ const emailTemplateSchema = new mongoose.Schema(
       type: String,
       required: true
     },
+    format: {
+      type: String,
+      enum: ['text', 'html'],
+      default: 'text'
+    },
     isDefault: {
       type: Boolean,
       default: false

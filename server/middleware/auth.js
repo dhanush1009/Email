@@ -24,3 +24,5 @@ export const authenticateJWT = async (req, res, next) => {
     return res.status(401).json({ message: 'Invalid or expired token.' });
   }
 };
+
+export const requireAuth = authenticateJWT;

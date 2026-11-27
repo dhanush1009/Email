@@ -12,14 +12,22 @@ import {
   Settings,
   Mail,
   Zap,
-  HelpCircle
+  HelpCircle,
+  MessageSquareReply,
+  Repeat,
+  FileSpreadsheet,
+  ShieldCheck
 } from 'lucide-react';
 
 const navItems = [
   { name: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
   { name: 'Contacts', path: '/contacts', icon: Users },
+  { name: 'Email Verification', path: '/email-verification', icon: ShieldCheck },
+  { name: 'Smart Excel Import', path: '/smart-import', icon: FileSpreadsheet },
   { name: 'Campaigns', path: '/campaigns', icon: Send },
   { name: 'Create Campaign', path: '/campaigns/new', icon: PlusCircle, highlight: true },
+  { name: 'Reply Tracking', path: '/reply-tracking', icon: MessageSquareReply },
+  { name: 'Follow-up Automation', path: '/follow-ups', icon: Repeat },
   { name: 'Templates', path: '/templates', icon: FileText },
   { name: 'Scheduler', path: '/scheduler', icon: Calendar },
   { name: 'Analytics', path: '/analytics', icon: BarChart3 },

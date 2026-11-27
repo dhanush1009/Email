@@ -15,7 +15,9 @@ import {
   Mail,
   Loader2,
   HelpCircle,
-  Clock
+  Clock,
+  Repeat,
+  ShieldCheck
 } from 'lucide-react';
 import PersonalizationTagDropdown from '../components/campaign/PersonalizationTagDropdown';
 import LivePreviewModal from '../components/campaign/LivePreviewModal';
@@ -24,6 +26,7 @@ import TestEmailModal from '../components/campaign/TestEmailModal';
 import { campaignService } from '../services/campaignService';
 import { contactService } from '../services/contactService';
 import { useNotification } from '../context/NotificationContext';
+import { useAuth } from '../context/AuthContext';
 import { validatePersonalization, extractVariables } from '../utils/personalization';
 import { validateCampaign } from '../utils/validators';
 import confetti from 'canvas-confetti';
@@ -34,11 +37,13 @@ const CampaignBuilderPage = () => {
   const navigate = useNavigate();
   const { success, error, warning } = useNotification();
 
+  const { user } = useAuth();
+
   // Campaign Form State
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [senderName, setSenderName] = useState('MailFlow Platform');
-  const [senderEmail, setSenderEmail] = useState('notifications@mailflow.app');
+  const [senderName, setSenderName] = useState(user?.name || 'Befhue Company');
+  const [senderEmail, setSenderEmail] = useState(user?.email || 'sdhanush1009@gmail.com');
   const [replyTo, setReplyTo] = useState('');
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
@@ -51,6 +56,11 @@ const CampaignBuilderPage = () => {
   const [scheduleDate, setScheduleDate] = useState('');
   const [scheduleTime, setScheduleTime] = useState('');
   const [timezone, setTimezone] = useState(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+
+  // Automated Follow-up State
+  const [enableFollowUps, setEnableFollowUps] = useState(true);
+  const [followUpWaitHours, setFollowUpWaitHours] = useState(48);
+  const [followUpMax, setFollowUpMax] = useState(2);
 
   // Modals
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
@@ -95,6 +105,25 @@ const CampaignBuilderPage = () => {
               const d = new Date(camp.scheduledAt);
               setScheduleDate(d.toISOString().split('T')[0]);
               setScheduleTime(d.toTimeString().substring(0, 5));
+            }
+            if (camp.followUpConfig) {
+              setEnableFollowUps(camp.followUpConfig.enabled !== false);
+              setFollowUpWaitHours(camp.followUpConfig.waitHours || 48);
+              setFollowUpMax(camp.followUpConfig.maxFollowUps || 2);
+            }
+          }
+        } else {
+          // Check if template was selected from Templates Library
+          const savedTemplate = sessionStorage.getItem('mailflow_selected_template');
+          if (savedTemplate) {
+            try {
+              const tmpl = JSON.parse(savedTemplate);
+              sessionStorage.removeItem('mailflow_selected_template');
+              if (tmpl.name) setName(`${tmpl.name} Campaign`);
+              if (tmpl.subject) setSubject(tmpl.subject);
+              if (tmpl.html || tmpl.body) setBody(tmpl.html || tmpl.body);
+            } catch (e) {
+              console.warn('Could not parse saved template:', e);
             }
           }
         }
@@ -168,7 +197,13 @@ const CampaignBuilderPage = () => {
       group: recipientType === 'group' ? selectedGroup : undefined,
       scheduledAt,
       timezone,
-      status
+      status,
+      followUpConfig: {
+        enabled: enableFollowUps,
+        waitHours: Number(followUpWaitHours) || 48,
+        maxFollowUps: Number(followUpMax) || 2,
+        isPaused: false
+      }
     };
   };
 
@@ -619,6 +654,74 @@ const CampaignBuilderPage = () => {
             )}
           </div>
 
+          {/* Automated Follow-up Sequence Card (Feature 1) */}
+          <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-card space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <Repeat className="w-4 h-4 text-brand-600" />
+                <span>Automated Follow-up</span>
+              </div>
+              <input
+                type="checkbox"
+                checked={enableFollowUps}
+                onChange={(e) => setEnableFollowUps(e.target.checked)}
+                className="rounded border-slate-300 text-brand-600 focus:ring-brand-500 h-4 w-4"
+              />
+            </div>
+
+            {enableFollowUps ? (
+              <div className="space-y-3 animate-in fade-in duration-150">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-slate-700">
+                    Wait Period
+                  </label>
+                  <span className="text-[11px] font-bold text-brand-600">
+                    {followUpWaitHours}h ({(followUpWaitHours / 24).toFixed(0)} days)
+                  </span>
+                </div>
+                <select
+                  value={followUpWaitHours}
+                  onChange={(e) => setFollowUpWaitHours(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 font-medium"
+                >
+                  <option value={24}>24 Hours (1 Day)</option>
+                  <option value={48}>48 Hours (2 Days - Recommended)</option>
+                  <option value={72}>72 Hours (3 Days)</option>
+                  <option value={96}>96 Hours (4 Days)</option>
+                </select>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Max Follow-ups
+                  </label>
+                  <select
+                    value={followUpMax}
+                    onChange={(e) => setFollowUpMax(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 font-medium"
+                  >
+                    <option value={1}>1 Follow-up</option>
+                    <option value={2}>2 Follow-ups (Default Sequence)</option>
+                    <option value={3}>3 Follow-ups</option>
+                  </select>
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-brand-50/60 border border-brand-100 text-[11px] text-slate-600 space-y-1">
+                  <div className="flex items-center gap-1.5 font-bold text-brand-800">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Auto-Stop on Reply</span>
+                  </div>
+                  <p className="text-slate-500 text-[10px] leading-tight">
+                    Follow-ups halt automatically when recipient replies. OOO messages are ignored.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">
+                Automated follow-ups disabled. Initial email only will be dispatched.
+              </p>
+            )}
+          </div>
+
           {/* Pre-flight Launch Checklist */}
           <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-2.5 text-xs">
             <span className="font-bold text-slate-900 block">Deliverability Checklist:</span>
@@ -637,6 +740,10 @@ const CampaignBuilderPage = () => {
             <div className="flex items-center gap-2 text-slate-600">
               <CheckCircle2 className={`w-3.5 h-3.5 text-emerald-500`} />
               <span>Unsubscribe header automatically injected</span>
+            </div>
+            <div className="flex items-center gap-2 text-slate-600">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+              <span>Verification guard active (Invalid & Risky addresses excluded)</span>
             </div>
           </div>
         </div>

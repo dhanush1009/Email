@@ -1,5 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useNotification } from '../../context/NotificationContext';
+import { notificationService } from '../../services/notificationService';
 import {
   Menu,
   Bell,
@@ -8,20 +10,170 @@ import {
   LogOut,
   Settings,
   ChevronDown,
-  ExternalLink,
-  ShieldCheck
+  AlertCircle,
+  CheckCircle2,
+  Trash2,
+  Check,
+  Radio,
+  Sparkles,
+  ShieldAlert
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 
 const Header = ({ setIsMobileOpen }) => {
-  const { user, logout } = useAuth();
+  const { user, token, logout } = useAuth();
+  const { error: toastError, success: toastSuccess, info: toastInfo } = useNotification();
   const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [loadingNotifs, setLoadingNotifs] = useState(false);
+  const eventSourceRef = useRef(null);
   const navigate = useNavigate();
 
   const handleLogout = () => {
     logout();
     navigate('/login');
   };
+
+  // Fetch notifications list
+  const fetchNotifications = async () => {
+    try {
+      setLoadingNotifs(true);
+      const data = await notificationService.getNotifications(20);
+      setNotifications(data.notifications || []);
+      setUnreadCount(data.unreadCount || 0);
+    } catch (err) {
+      console.warn('Failed to load notifications:', err.message);
+    } finally {
+      setLoadingNotifs(false);
+    }
+  };
+
+  // Mark single as read
+  const handleMarkAsRead = async (id, e) => {
+    e?.stopPropagation();
+    try {
+      await notificationService.markAsRead(id);
+      setNotifications((prev) =>
+        prev.map((n) => (n._id === id ? { ...n, isRead: true } : n))
+      );
+      setUnreadCount((prev) => Math.max(0, prev - 1));
+    } catch (err) {
+      console.warn('Failed to mark read:', err.message);
+    }
+  };
+
+  // Mark all as read
+  const handleMarkAllAsRead = async () => {
+    try {
+      await notificationService.markAllAsRead();
+      setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+      setUnreadCount(0);
+      toastSuccess('All notifications marked as read.');
+    } catch (err) {
+      toastError('Failed to mark all as read.');
+    }
+  };
+
+  // Delete notification
+  const handleDeleteNotification = async (id, e) => {
+    e?.stopPropagation();
+    try {
+      await notificationService.deleteNotification(id);
+      setNotifications((prev) => prev.filter((n) => n._id !== id));
+      setUnreadCount((prev) => Math.max(0, prev - 1));
+    } catch (err) {
+      toastError('Failed to delete notification.');
+    }
+  };
+
+  // Test Simulation: Trigger a simulated blocked email to verify real-time alert!
+  const handleTestSimulation = async () => {
+    try {
+      await notificationService.testBlockedNotification({
+        recipientEmail: 'blocked-user-' + Math.floor(Math.random() * 900 + 100) + '@spambox.net',
+        campaignName: 'Client Outreach Campaign',
+        reason: '550 5.7.1 Service unavailable; Recipient blocked by anti-spam policy'
+      });
+      fetchNotifications();
+    } catch (err) {
+      toastError('Failed to run test simulation.');
+    }
+  };
+
+  // Initialize Real-time Server-Sent Events (SSE) + Polling Fallback
+  useEffect(() => {
+    fetchNotifications();
+
+    const currentToken = token || localStorage.getItem('mailflow_token') || '';
+    const sseUrl = `/api/notifications/stream?token=${encodeURIComponent(currentToken)}`;
+
+    let es;
+    try {
+      es = new EventSource(sseUrl);
+      eventSourceRef.current = es;
+
+      es.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+
+          if (payload.type === 'email_blocked') {
+            const notif = payload.notification;
+
+            // SUDDEN NOTIFICATION TOAST: Alert user immediately on their screen!
+            toastError(
+              `🚨 EMAIL BLOCKED: ${notif.recipientEmail} was blocked (${notif.reason || 'SMTP 550'}). Other emails in campaign are continuing to send!`,
+              8000
+            );
+
+            // Update badge & prepend to notifications list
+            setUnreadCount((c) => c + 1);
+            setNotifications((prev) => [
+              {
+                _id: notif._id || Date.now().toString(),
+                title: notif.title,
+                message: notif.message,
+                type: 'email_blocked',
+                severity: 'error',
+                recipientEmail: notif.recipientEmail,
+                campaignName: notif.campaignName,
+                isRead: false,
+                metadata: {
+                  reason: notif.reason,
+                  recipientEmail: notif.recipientEmail,
+                  campaignName: notif.campaignName
+                },
+                createdAt: notif.createdAt || new Date()
+              },
+              ...prev
+            ]);
+          }
+        } catch (err) {
+          // ignore stream parse errors
+        }
+      };
+
+      es.onerror = () => {
+        // EventSource will automatically retry connecting
+      };
+    } catch (err) {
+      console.warn('[SSE] EventSource unavailable:', err.message);
+    }
+
+    // Secondary fallback poller every 10 seconds
+    const interval = setInterval(async () => {
+      try {
+        const count = await notificationService.getUnreadCount();
+        setUnreadCount(count);
+      } catch {}
+    }, 10000);
+
+    return () => {
+      clearInterval(interval);
+      if (es) es.close();
+    };
+  }, [token]);
 
   return (
     <header className="sticky top-0 z-30 h-16 bg-white/90 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between">
@@ -53,14 +205,154 @@ const Header = ({ setIsMobileOpen }) => {
           <span>SMTP Engine Ready</span>
         </div>
 
-        {/* Notifications Button */}
-        <button
-          className="p-2 rounded-lg text-slate-500 hover:text-slate-700 hover:bg-slate-100 relative transition-colors"
-          title="Notifications"
-        >
-          <Bell className="w-4 h-4" />
-          <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-brand-600 rounded-full"></span>
-        </button>
+        {/* Notifications Button & Dropdown Center */}
+        <div className="relative">
+          <button
+            onClick={() => {
+              setNotifOpen((prev) => !prev);
+              if (!notifOpen) fetchNotifications();
+            }}
+            className="p-2 rounded-lg text-slate-500 hover:text-slate-700 hover:bg-slate-100 relative transition-colors focus:outline-none"
+            title="Notifications & Block Alerts"
+            aria-label="Notifications"
+          >
+            <Bell className={`w-4 h-4 ${unreadCount > 0 ? 'text-rose-600' : ''}`} />
+            {unreadCount > 0 && (
+              <span className="absolute -top-1 -right-1 px-1.5 py-0.2 min-w-[18px] h-[18px] bg-rose-600 text-white rounded-full text-[10px] font-bold flex items-center justify-center animate-pulse shadow-sm">
+                {unreadCount > 9 ? '9+' : unreadCount}
+              </span>
+            )}
+          </button>
+
+          {/* Notifications Dropdown Panel */}
+          {notifOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-30"
+                onClick={() => setNotifOpen(false)}
+              />
+              <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-slate-200/90 py-2 z-40 animate-in fade-in-50 duration-150">
+                {/* Header */}
+                <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-sm text-slate-900">Notifications</span>
+                    {unreadCount > 0 && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-700">
+                        {unreadCount} unread
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {unreadCount > 0 && (
+                      <button
+                        onClick={handleMarkAllAsRead}
+                        className="text-[11px] text-brand-600 hover:text-brand-800 font-semibold px-2 py-1 rounded hover:bg-brand-50 transition-colors"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                    <button
+                      onClick={handleTestSimulation}
+                      className="text-[10px] text-slate-500 hover:text-slate-800 px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 font-medium transition-colors"
+                      title="Simulate a sudden blocked email alert"
+                    >
+                      Test Alert
+                    </button>
+                  </div>
+                </div>
+
+                {/* Notifications List */}
+                <div className="max-h-96 overflow-y-auto divide-y divide-slate-100">
+                  {notifications.length === 0 ? (
+                    <div className="py-8 px-4 text-center">
+                      <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2 opacity-80" />
+                      <p className="text-xs font-semibold text-slate-700">No Block Alerts or Notifications</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Bulk email deliveries and mailbox monitoring are operating cleanly.
+                      </p>
+                    </div>
+                  ) : (
+                    notifications.map((n) => {
+                      const isBlocked = n.type === 'email_blocked';
+                      return (
+                        <div
+                          key={n._id}
+                          className={`p-3.5 transition-colors flex items-start gap-3 ${
+                            !n.isRead ? 'bg-rose-50/40' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="shrink-0 mt-0.5">
+                            {isBlocked ? (
+                              <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center font-bold">
+                                <ShieldAlert className="w-4 h-4" />
+                              </div>
+                            ) : (
+                              <div className="w-7 h-7 rounded-lg bg-brand-100 text-brand-600 flex items-center justify-center font-bold">
+                                <Bell className="w-4 h-4" />
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-1">
+                              <h4 className="text-xs font-bold text-slate-900 truncate">
+                                {n.recipientEmail ? `🚨 Blocked: ${n.recipientEmail}` : n.title}
+                              </h4>
+                              {!n.isRead && (
+                                <span className="w-1.5 h-1.5 rounded-full bg-rose-600 shrink-0"></span>
+                              )}
+                            </div>
+
+                            <p className="text-[11px] text-slate-600 mt-1 leading-snug">
+                              {n.metadata?.reason || n.message}
+                            </p>
+
+                            {n.campaignName && (
+                              <div className="text-[10px] text-slate-400 mt-1">
+                                Campaign: <span className="font-medium text-slate-600">{n.campaignName}</span>
+                              </div>
+                            )}
+
+                            {/* Continuous Delivery Reassurance */}
+                            {isBlocked && (
+                              <div className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-medium">
+                                <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                                <span>Continuous send active (other emails not stopped)</span>
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-slate-100/60 text-[10px] text-slate-400">
+                              <span>
+                                {n.createdAt ? new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recently'}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {!n.isRead && (
+                                  <button
+                                    onClick={(e) => handleMarkAsRead(n._id, e)}
+                                    className="text-brand-600 hover:text-brand-800 font-semibold"
+                                  >
+                                    Mark read
+                                  </button>
+                                )}
+                                <button
+                                  onClick={(e) => handleDeleteNotification(n._id, e)}
+                                  className="text-slate-400 hover:text-rose-600"
+                                  title="Delete notification"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
 
         {/* User Profile */}
         <div className="relative">

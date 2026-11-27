@@ -63,5 +63,10 @@ export const campaignService = {
   resendFailed: async (id) => {
     const res = await api.post(`/campaigns/${id}/resend-failed`);
     return res.data;
+  },
+
+  getAudienceSummary: async (params = {}) => {
+    const res = await api.get('/campaigns/audience-summary', { params });
+    return res.data;
   }
 };

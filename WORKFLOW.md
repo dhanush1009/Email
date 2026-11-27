@@ -470,10 +470,10 @@ NODE_ENV=production
 BASE_URL=http://localhost:5000
 
 # MongoDB Database Connection
-MONGODB_URI=mongodb+srv://mailflow_admin:Dha%402005@mailflowcluster.0ckl9an.mongodb.net/mailflow?retryWrites=true&w=majority
+MONGODB_URI=mongodb+srv://<username>:<password>@cluster.mongodb.net/mailflow?retryWrites=true&w=majority
 
 # JWT Authentication Secret Key
-JWT_SECRET=mailflow_super_secret_jwt_key_2026_production
+JWT_SECRET=your_super_secret_jwt_key_here
 
 # Redis Connection for BullMQ Queue
 REDIS_URL=redis://127.0.0.1:6379
@@ -481,9 +481,9 @@ REDIS_URL=redis://127.0.0.1:6379
 # SMTP Email Delivery Provider (Gmail SMTP / Brevo / AWS SES)
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
-SMTP_USER=sdhanush1009@gmail.com
-SMTP_PASS=lvuukyhldqktdafb
-DEFAULT_FROM_EMAIL=sdhanush1009@gmail.com
+SMTP_USER=your_email@gmail.com
+SMTP_PASS=your_16_character_app_password
+DEFAULT_FROM_EMAIL=your_email@gmail.com
 DEFAULT_FROM_NAME="MailFlow Platform"
 ```
 
@@ -513,3 +513,265 @@ npm start
 | `ENOTFOUND sdhanush1009@gmail.com` | Email address entered as `SMTP_HOST` | Set `SMTP_HOST=smtp.gmail.com`. The mail server host must be a hostname, not an email address. |
 | `BullMQ: Redis connection refused` | Redis daemon is not running on port 6379 | Start `redis-server.exe --port 6379`. MailFlow automatically switches to its in-memory batch runner if Redis is temporarily unreachable. |
 | Emails landing in Spam folder | Missing SPF/DKIM or high volume on fresh account | Warm up your domain gradually, verify domain records in Google Postmaster Tools, and use the built-in rate limiter. |
+
+---
+
+## 9. Feature: Automated Email Follow-up & Reply Monitoring
+
+MailFlow incorporates an automated multi-step follow-up and reply monitoring engine designed to increase cold outreach reply rates while protecting sender reputation.
+
+```
++------------------+         Wait 48h (2 Days)          +--------------------+
+| Initial Campaign +----------------------------------->| IMAP Mailbox Check |
+| Email Dispatched |                                    | In-Reply-To Header |
++------------------+                                    +---------+----------+
+                                                                  |
+                                   +------------------------------+------------------------------+
+                                   |                                                             |
+                            [Genuine Reply]                                               [No Reply Found]
+                                   |                                                             |
+                                   v                                                             v
+                   +-------------------------------+                             +-------------------------------+
+                   | 1. Mark Status: 'Replied'     |                             | 1. Personalize Step 1 Template|
+                   | 2. Auto-Cancel Follow-up 1 & 2|                             | 2. Dispatch Follow-up #1      |
+                   | 3. Add to Conversation Thread |                             | 3. Schedule 48h Next Check    |
+                   +-------------------------------+                             +-------------------------------+
+                                                                                                 |
+                                                                                        Wait 48h (2 Days)
+                                                                                                 |
+                                                                                  +--------------+--------------+
+                                                                                  |                             |
+                                                                           [Genuine Reply]               [No Reply]
+                                                                                  |                             |
+                                                                                  v                             v
+                                                                    +-----------------------+     +-----------------------+
+                                                                    | Cancel Remaining Step |     | Dispatch Follow-up #2 |
+                                                                    | Stop Sequence         |     | Final Touchpoint / End|
+                                                                    +-----------------------+     +-----------------------+
+```
+
+### Key Capabilities
+
+1. **IMAP & Gmail Mailbox Sync (`/api/replies/sync`)**:
+   - Secure TLS connection (`imap.gmail.com:993` with TLS `rejectUnauthorized: false`).
+   - Analyzes incoming messages and matches replies using:
+     - `In-Reply-To` and `References` RFC 822 headers matching `EmailLog.smtpMessageId`.
+     - Recipient email address correlation against pending outbound campaigns.
+     - Subject normalization matching (strips `Re:`, `Fwd:`, and bracketed tags).
+2. **Deterministic Status Transitions**:
+   - `Email Sent` -> `Waiting for Reply` -> `Replied` / `No Reply` / `Follow-up Scheduled` / `Follow-up Sent`.
+3. **Guaranteed Auto-Cancellation of Pending Follow-ups**:
+   - The instant a genuine recipient reply is detected, `nextFollowUpDate` is cleared (`null`), and all pending steps in `followUps` array are immediately transitioned from `scheduled` to `cancelled`.
+   - Never sends automated messages once a real conversation has started.
+4. **Out-of-Office (OOO) & Auto-Responder Protection**:
+   - Checks headers (`auto-submitted: auto-replied`, `precedence: auto_reply`, `x-autoreply`) and subject prefixes (`Automatic reply:`, `Out of Office`).
+   - Records the auto-responder into `conversationHistory` with type `inbound_autoreply`.
+   - **Crucial Rule**: Does NOT mark the contact as `Replied` and does NOT cancel the 48-hour follow-up sequence.
+5. **Reply Tracking Dashboard (`/reply-tracking`)**:
+   - Real-time KPIs: Total Sent, Replies Received, Waiting for Reply, No Reply, Follow-ups Scheduled, Follow-ups Sent, Reply Rate %.
+   - Recipient Table with search, status filter pills, and date indicators.
+   - Slide-over Conversation Drawer displaying full chronological thread history with direction tags (`outbound_initial`, `inbound_reply`, `inbound_autoreply`, `manual_reply`).
+   - One-click Mailbox Sync & Interactive Reply Simulator modal for rapid testing.
+6. **Follow-up Automation Configurator (`/follow-ups`)**:
+   - Per-campaign rule management: delay hours (default: 48 hours / 2 days), touchpoint cap (1 to 4 steps), pause/resume toggle.
+   - Multi-step template editor with dynamic variable tags (`{{originalSubject}}`, `{{firstName}}`, `{{companyName}}`, `{{senderName}}`).
+   - Manual "Process Due Follow-ups" queue runner.
+
+---
+
+## 10. Feature: Smart Excel Contact Extraction
+
+MailFlow features an automated contact extraction engine for Excel and CSV spreadsheets that isolates target attributes while discarding noisy, irrelevant data.
+
+```
+   Raw Uploaded Spreadsheet (.xlsx, .xls, .csv)
+   Columns: [Full Name, Work Email, Organization, Mobile Phone, Home Address, Website, Notes]
+                                  |
+                                  v
+             +-----------------------------------------+
+             |    Smart Column Detection Heuristics    |
+             |   - Name: "Full Name" / First + Last    |
+             |   - Email: "Work Email"                 |
+             |   - Company: "Organization"             |
+             +--------------------+--------------------+
+                                  |
+               +------------------+------------------+
+               | Discard Unneeded Columns            |
+               | [Mobile Phone, Home Address,        |
+               |  Website, Notes]                    |
+               +------------------+------------------+
+                                  |
+                                  v
+             +-----------------------------------------+
+             |   Strict 3-Field Extraction & Audit     |
+             |   - ONLY Name, Email, and Company       |
+             |   - Syntax & In-File Duplicate Guard    |
+             |   - Database Duplicate Detection        |
+             +--------------------+--------------------+
+                                  |
+                                  v
+             +-----------------------------------------+
+             | Interactive Pre-Import Preview Table    |
+             | - Inline editing of Name, Email, Company|
+             | - Row removal & status validation pills |
+             | - Target Group assignment & 1-Click Save|
+             +-----------------------------------------+
+```
+
+### Key Capabilities
+
+1. **File Format Support**:
+   - Supports `.xlsx` (Excel OpenXML), `.xls` (Legacy Excel BIFF8), and `.csv` (Comma-Separated Values).
+   - Drag-and-drop upload zone with animated progress indicators.
+2. **Intelligent Column Auto-Detection**:
+   - Detects Name from `Name`, `Full Name`, `Contact Name`, `Person`, or automatically combines separated `First Name` + `Last Name`.
+   - Detects Email from `Email`, `Email Address`, `Contact Email`, `Work Email`, `Mail`, or through regex sampling of column values.
+   - Detects Company from `Company`, `Company Name`, `Organization`, `Employer`, `Business`, `Firm`.
+3. **Strict Column Exclusion**:
+   - Deliberately filters out and ignores phone numbers, street addresses, postal codes, websites, personal notes, and internal CRM IDs.
+4. **Comprehensive Validation Summary**:
+   - Total Rows Detected
+   - Valid Emails Count
+   - Duplicate Emails in File
+   - Duplicate Emails in Existing Database
+   - Invalid Email Syntax Count
+   - Missing Names / Missing Companies Count
+5. **Pre-Import Editable Preview Table (`/smart-import`)**:
+   - Displays **ONLY** Name, Email, and Company.
+   - Status indicators: `Valid`, `Duplicate in File`, `Already in Database`, `Invalid Format`, `Missing Data`.
+   - Inline row editing and row deletion.
+   - Filter pills: All, Valid Only, Duplicates, Issues.
+   - Target audience group selector (assign to existing segment or create a new group on the fly).
+6. **Safe Batch Database Insertion**:
+   - Writes clean, sanitized records to MongoDB with source file metadata and batch IDs.
+
+---
+
+## 11. Feature: Email Validation, Multi-Level Deliverability & Spam Risk Detection Engine
+
+MailFlow features an enterprise-grade multi-level email verification and spam risk detection system that protects sender reputation by validating addresses across syntax, domain, mail exchange (MX), and mailbox deliverability before any contacts can enter the database.
+
+### The Problem That Was Fixed
+Previously, the system made an erroneous assumption: if an address had valid syntax and the domain had MX records (such as `nonexistentuser123@gmail.com`), it was incorrectly marked as `VALID`.
+**This has been completely investigated and resolved:**
+1. **MX records only prove the domain has mail servers, NOT that an individual mailbox exists.**
+2. When no external verification API is configured, the application explicitly classifies mailbox existence as `UNKNOWN` rather than fabricating a `VALID` result.
+3. Catch-all domains (domains configured to accept arbitrary local parts) are explicitly classified as `CATCH-ALL` and are **never** marked `VALID`.
+4. Provider API errors or timeouts are safely classified as `UNKNOWN` and **never** fall back to `VALID`.
+
+```
+   Raw Spreadsheet (.xlsx, .xls, .csv)
+                    |
+                    v
+   +---------------------------------------------------------------+
+   |   Step 1: Extract Name, Email, Company Only                   |
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   LEVEL A: Syntax & RFC 5322 Format Check                     |
+   |   - Reject missing @, spaces, double dots, length >254        |
+   |   - Syntax: Valid | Invalid                                   |
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   Deduplication Guard (In-File & In-Database)                 |
+   |   - Yellow = 'Duplicate' (prevents re-import or resends)      |
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   LEVEL D: Disposable / Temporary Email Trap Check            |
+   |   - 150+ known disposable domains (mailinator, tempmail, etc.)|
+   |   - Orange = 'Risky' (excluded by default, requires unlock)   |
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   Historical Suppression & Account Bounce Audit               |
+   |   - Checks previous bounces & unsubscribes in MongoDB         |
+   |   - Orange = 'Risky' (suppression list / past hard bounce)    |
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   LEVEL B & C: Live DNS Domain & MX Exchange Verification     |
+   |   - Resolves DNS MX records via dns.promises.resolveMx        |
+   |   - Detects non-existent domains (NXDOMAIN -> Invalid)        |
+   |   - Detects Null MX (RFC 7505 explicit mail rejection)        |
+   |   - Red = 'Invalid' (strictly blocked from database)          |
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   LEVEL E: Generic Role-Based Detection                       |
+   |   - info@, support@, sales@, admin@, billing@, team@          |
+   |   - Blue = 'Role-Based' (requires explicit user approval)     |
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   LEVEL F & G: Mailbox Deliverability & Catch-All Engine      |
+   |   - Supported APIs: ZeroBounce, NeverBounce, Bouncer, Abstract|
+   |   - Deliverable Mailbox -> Green = 'Valid'                    |
+   |   - Undeliverable Mailbox -> Red = 'Invalid'                  |
+   |   - Catch-All Domain -> Purple = 'Catch-All' (NEVER Valid)    |
+   |   - Provider Timeout / Auth Error -> Gray = 'Unknown'         |
+   |   - NO API Configured -> Gray = 'Unknown' (Mailbox Unverified)|
+   +-------------------------------+-------------------------------+
+                                   |
+                                   v
+   +---------------------------------------------------------------+
+   |   Pre-Import Interactive Verification Dashboard               |
+   |   - Dedicated Columns: Email, Syntax, Domain, MX,             |
+   |     Mailbox, Final Status, Reason                             |
+   |   - Zero database writes until user clicks Confirm Import     |
+   |   - Downloadable Excel (.xlsx) / CSV Verification Reports     |
+   +---------------------------------------------------------------+
+```
+
+### Verification Status Definitions
+
+| Status | Color | Deliverability Meaning | Default Import Rule |
+|---|---|---|---|
+| **Valid** | **Green** | Provider confirmed mailbox exists, is deliverable, and has no risk flags | Pre-selected for import |
+| **Invalid** | **Red** | Malformed syntax, non-existent domain (NXDOMAIN), Null MX, or provider confirmed mailbox does not exist | **Strictly blocked** from import |
+| **Risky** | **Orange** | Known disposable/temporary email provider, or address previously bounced / suppressed | **Excluded by default** (unlockable upon review) |
+| **Catch-All** | **Purple** | Domain accepts messages for arbitrary addresses; individual mailbox existence cannot be confirmed | **Excluded by default** (never Valid; requires explicit review) |
+| **Role-Based** | **Blue** | Generic address (`info@`, `support@`, `sales@`) with valid MX mail servers | **Excluded by default** (requires approval checkbox) |
+| **Duplicate** | **Yellow** | Address already exists within the file or existing audience database | Excluded to prevent duplicate sends |
+| **Unknown** | **Gray** | No verification API configured, DNS query timed out, or provider result inconclusive | **Excluded by default** (marked as unverified to protect deliverability) |
+
+### Verification Results Table & Report Specification
+
+The interactive dashboard and the downloadable verification report (`POST /api/verify/download-report`) provide multi-level verification audit columns:
+
+1. **Email Address**: Clean recipient address.
+2. **Contact / Company**: Extracted name and organization.
+3. **Syntax**: `Valid` or `Invalid` (RFC 5322 syntax check).
+4. **Domain**: `Active`, `NXDOMAIN` (non-existent), or `Timeout`.
+5. **MX**: `Active (<primaryHost>)`, `No MX`, or `Null MX`.
+6. **Mailbox**: `Deliverable`, `Undeliverable`, `Catch-All`, `Risky`, `Unverified`, or `Unknown`.
+7. **Final Status**: Unified status badge (`Valid`, `Invalid`, `Risky`, `Catch-All`, `Role-Based`, `Duplicate`, `Unknown`).
+8. **Reason**: Precise diagnostic reason explaining the exact verification decision.
+
+### External Verification Provider Integration (ZeroBounce, NeverBounce, Bouncer, AbstractAPI)
+
+MailFlow supports the major verification providers via backend environment variables in `.env`:
+
+```env
+# Verification Provider Choice: 'zerobounce' | 'neverbounce' | 'bouncer' | 'abstract'
+EMAIL_VERIFY_PROVIDER=zerobounce
+EMAIL_VERIFY_API_KEY=your_production_api_key_here
+```
+
+#### Strict Provider Fallback Guarantees:
+- **No API Key**: Mailbox status is set to `unverified` and final status is set to `Unknown` (or `Role-Based`/`Risky`). **Never marks unverified addresses as `Valid`!**
+- **Auth Failure (401/403)**: Sets mailbox to `unknown` and final status to `Unknown` with message: `"Provider authentication failed"`.
+- **Timeout / Network Error**: Sets mailbox to `unknown` and final status to `Unknown` with message: `"Provider request timed out"`.
+- **Catch-All Detected**: Sets mailbox to `catch-all` and final status to `Catch-All`.
+
+
+
+

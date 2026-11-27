@@ -73,7 +73,8 @@ export const createCampaign = async (req, res) => {
       group: group || '',
       scheduledAt: scheduledAt ? new Date(scheduledAt) : undefined,
       timezone: timezone || 'UTC',
-      status: status || (scheduledAt ? 'scheduled' : 'draft')
+      status: status || (scheduledAt ? 'scheduled' : 'draft'),
+      followUpConfig: req.body.followUpConfig || undefined
     });
 
     if (scheduledAt) {
@@ -112,6 +113,55 @@ export const deleteCampaign = async (req, res) => {
     await ScheduledJob.deleteMany({ campaignId: req.params.id });
     await EmailLog.deleteMany({ campaignId: req.params.id });
     return res.json({ message: 'Campaign and associated logs removed' });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+export const getAudienceSummary = async (req, res) => {
+  try {
+    const { recipientType = 'all', group = '' } = req.query;
+    const userId = req.user._id;
+
+    const baseQuery = { userId };
+    if (recipientType === 'group' && group) {
+      baseQuery.group = group;
+    }
+
+    const [
+      total,
+      unsubscribed,
+      bounced,
+      invalid,
+      risky,
+      verifiedValid
+    ] = await Promise.all([
+      Contact.countDocuments(baseQuery),
+      Contact.countDocuments({ ...baseQuery, isUnsubscribed: true }),
+      Contact.countDocuments({ ...baseQuery, isBounced: true, isUnsubscribed: false }),
+      Contact.countDocuments({ ...baseQuery, verificationStatus: 'Invalid', isUnsubscribed: false, isBounced: false }),
+      Contact.countDocuments({ ...baseQuery, verificationStatus: 'Risky', isUnsubscribed: false, isBounced: false }),
+      Contact.countDocuments({ ...baseQuery, verificationStatus: 'Valid', isUnsubscribed: false, isBounced: false })
+    ]);
+
+    const eligible = await Contact.countDocuments({
+      ...baseQuery,
+      isUnsubscribed: false,
+      isBounced: false,
+      verificationStatus: { $nin: ['Invalid', 'Risky'] }
+    });
+
+    return res.json({
+      total,
+      eligible,
+      verifiedValid,
+      excluded: {
+        unsubscribed,
+        bounced,
+        invalid,
+        risky
+      }
+    });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }

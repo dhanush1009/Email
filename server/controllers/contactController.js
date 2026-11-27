@@ -3,6 +3,7 @@ import ContactGroup from '../models/ContactGroup.js';
 import * as XLSX from 'xlsx';
 import csvParser from 'csv-parser';
 import { Readable } from 'stream';
+import { emailVerificationService } from '../services/emailVerificationService.js';
 
 // Email validator regex
 const isValidEmail = (email) => {
@@ -11,11 +12,15 @@ const isValidEmail = (email) => {
 
 export const getContacts = async (req, res) => {
   try {
-    const { search, group, page = 1, limit = 100 } = req.query;
+    const { search, group, verificationStatus, page = 1, limit = 100 } = req.query;
     const query = { userId: req.user._id };
 
     if (group && group !== 'All') {
       query.group = group;
+    }
+
+    if (verificationStatus && verificationStatus !== 'All') {
+      query.verificationStatus = verificationStatus;
     }
 
     if (search) {
@@ -204,6 +209,17 @@ export const importContacts = async (req, res) => {
 
       const cleanEmail = String(email).trim().toLowerCase();
 
+      // Multi-level validation: syntax, domain DNS, MX record, and disposable check
+      const verifyRes = await emailVerificationService.verifyEmail({
+        email: cleanEmail,
+        userId: req.user._id
+      });
+
+      if (verifyRes.status === 'Invalid' || verifyRes.syntax === 'invalid') {
+        invalidSkipped++;
+        continue;
+      }
+
       // Check duplicate
       const existing = await Contact.findOne({ userId: req.user._id, email: cleanEmail });
       if (existing) {
@@ -227,7 +243,9 @@ export const importContacts = async (req, res) => {
         companyName: company,
         jobTitle,
         phone,
-        group: contactGroup
+        group: contactGroup,
+        verificationStatus: verifyRes.status || 'Valid',
+        verificationReason: verifyRes.reason || 'Verified on import'
       });
 
       imported++;

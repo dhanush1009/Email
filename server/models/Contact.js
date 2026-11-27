@@ -78,6 +78,15 @@ const contactSchema = new mongoose.Schema(
       default: false,
       index: true
     },
+    isBlocked: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    blockedReason: {
+      type: String,
+      default: ''
+    },
     bounceReason: {
       type: String,
       default: ''
@@ -85,6 +94,81 @@ const contactSchema = new mongoose.Schema(
     consentGivenAt: {
       type: Date,
       default: Date.now
+    },
+
+    // Source tracking for Smart Excel Extraction
+    importSourceFile: {
+      type: String,
+      default: ''
+    },
+    importBatchId: {
+      type: String,
+      default: ''
+    },
+
+    // Aggregated reply status tracking
+    latestReplyStatus: {
+      type: String,
+      default: 'Never Contacted'
+    },
+    lastRepliedAt: {
+      type: Date
+    },
+
+    // Email Validation & Spam Risk Detection Fields
+    verificationStatus: {
+      type: String,
+      enum: ['Valid', 'Invalid', 'Risky', 'Role-Based', 'Catch-All', 'Unknown', 'Duplicate', 'Unverified'],
+      default: 'Unverified',
+      index: true
+    },
+    verificationReason: {
+      type: String,
+      default: ''
+    },
+    syntaxStatus: {
+      type: String,
+      default: 'unverified'
+    },
+    domainStatus: {
+      type: String,
+      default: 'unverified'
+    },
+    mxStatus: {
+      type: String,
+      default: 'unverified'
+    },
+    mailboxStatus: {
+      type: String,
+      default: 'unverified'
+    },
+    verifiedAt: {
+      type: Date
+    },
+    mxRecordFound: {
+      type: Boolean,
+      default: false
+    },
+    mxHost: {
+      type: String,
+      default: ''
+    },
+    isDisposable: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    isRoleBased: {
+      type: Boolean,
+      default: false
+    },
+    spamScore: {
+      type: Number,
+      default: 0
+    },
+    verificationProvider: {
+      type: String,
+      default: 'Local DNS/MX Engine'
     }
   },
   {
@@ -96,5 +180,6 @@ const contactSchema = new mongoose.Schema(
 contactSchema.index({ userId: 1, email: 1 }, { unique: true });
 contactSchema.index({ userId: 1, group: 1 });
 contactSchema.index({ userId: 1, isUnsubscribed: 1, isBounced: 1 });
+contactSchema.index({ userId: 1, importBatchId: 1 });
 
 export default mongoose.model('Contact', contactSchema);
