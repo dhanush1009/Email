@@ -55,6 +55,11 @@ export const contactService = {
     return res.data;
   },
 
+  assignContactsToGroup: async (data) => {
+    const res = await api.post('/contacts/assign-group', data);
+    return res.data;
+  },
+
   deleteGroup: async (id) => {
     const res = await api.delete(`/contacts/groups/${id}`);
     return res.data;

@@ -16,7 +16,7 @@ export const getContacts = async (req, res) => {
     const query = { userId: req.user._id };
 
     if (group && group !== 'All') {
-      query.group = group;
+      query.group = { $regex: new RegExp(`^${group.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') };
     }
 
     if (category && category !== 'All') {
@@ -129,7 +129,17 @@ export const updateContact = async (req, res) => {
     }
     if (jobTitle !== undefined) contact.jobTitle = jobTitle;
     if (phone !== undefined) contact.phone = phone;
-    if (group !== undefined) contact.group = group;
+    if (group !== undefined) {
+      const trimmedGroup = typeof group === 'string' ? group.trim() : '';
+      contact.group = trimmedGroup;
+      if (trimmedGroup) {
+        await ContactGroup.findOneAndUpdate(
+          { userId: req.user._id, name: trimmedGroup },
+          { $setOnInsert: { description: '' } },
+          { upsert: true }
+        );
+      }
+    }
     if (category !== undefined) contact.category = category;
     if (tags !== undefined) contact.tags = tags;
     if (customFields !== undefined) contact.customFields = customFields;
@@ -273,8 +283,29 @@ export const importContacts = async (req, res) => {
 
 export const getGroups = async (req, res) => {
   try {
-    const groups = await ContactGroup.find({ userId: req.user._id }).sort({ name: 1 });
-    return res.json({ groups });
+    const userId = req.user._id;
+    const [groups, groupCounts] = await Promise.all([
+      ContactGroup.find({ userId }).sort({ name: 1 }),
+      Contact.aggregate([
+        { $match: { userId, group: { $exists: true, $ne: '' } } },
+        { $group: { _id: '$group', count: { $sum: 1 } } }
+      ])
+    ]);
+
+    const countMap = {};
+    groupCounts.forEach((gc) => {
+      countMap[gc._id] = gc.count;
+    });
+
+    const enrichedGroups = groups.map((g) => {
+      const gObj = g.toObject ? g.toObject() : g;
+      return {
+        ...gObj,
+        contactCount: countMap[g.name] !== undefined ? countMap[g.name] : (g.contactCount || 0)
+      };
+    });
+
+    return res.json({ groups: enrichedGroups });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
@@ -282,28 +313,139 @@ export const getGroups = async (req, res) => {
 
 export const createGroup = async (req, res) => {
   try {
-    const { name, description } = req.body;
-    if (!name || !name.trim()) return res.status(400).json({ message: 'Group name required' });
+    const { name, description, contactIds } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ message: 'Group name is required' });
+    }
 
-    const existing = await ContactGroup.findOne({ userId: req.user._id, name: name.trim() });
-    if (existing) return res.status(400).json({ message: 'Group name already exists' });
+    const trimmedName = name.trim();
+    const userId = req.user._id;
 
-    const group = await ContactGroup.create({
-      userId: req.user._id,
-      name: name.trim(),
-      description: description || ''
+    // Find existing group (case-insensitive) or create a new one
+    let group = await ContactGroup.findOne({
+      userId,
+      name: { $regex: new RegExp(`^${trimmedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
     });
 
-    return res.status(201).json(group);
+    let isNew = false;
+    if (!group) {
+      group = await ContactGroup.create({
+        userId,
+        name: trimmedName,
+        description: description || '',
+        contactCount: 0
+      });
+      isNew = true;
+    } else if (description !== undefined && description !== group.description) {
+      group.description = description;
+      await group.save();
+    }
+
+    // If contact IDs are provided, assign them immediately to this group
+    let assignedCount = 0;
+    if (Array.isArray(contactIds) && contactIds.length > 0) {
+      const updateResult = await Contact.updateMany(
+        { _id: { $in: contactIds }, userId },
+        { $set: { group: group.name } }
+      );
+      assignedCount = updateResult.modifiedCount;
+    }
+
+    // Refresh accurate contact count
+    const totalContacts = await Contact.countDocuments({ userId, group: group.name });
+    group.contactCount = totalContacts;
+    await group.save();
+
+    return res.status(isNew ? 201 : 200).json({
+      group,
+      assignedCount,
+      totalContacts,
+      message: isNew
+        ? `Group "${group.name}" created successfully${assignedCount > 0 ? ` with ${assignedCount} contacts added` : ''}.`
+        : `Group "${group.name}" is ready${assignedCount > 0 ? ` with ${assignedCount} contacts added` : ''}.`
+    });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    console.error('Error creating group:', err);
+    return res.status(500).json({ message: err.message || 'Error creating group' });
+  }
+};
+
+export const assignContactsToGroup = async (req, res) => {
+  try {
+    const { contactIds, groupName } = req.body;
+    if (!Array.isArray(contactIds) || contactIds.length === 0) {
+      return res.status(400).json({ message: 'Please select at least one contact to assign.' });
+    }
+
+    const userId = req.user._id;
+
+    // If groupName is empty or null, remove contacts from any group
+    if (!groupName || !groupName.trim()) {
+      const updateResult = await Contact.updateMany(
+        { _id: { $in: contactIds }, userId },
+        { $set: { group: '' } }
+      );
+      return res.json({
+        success: true,
+        assignedCount: updateResult.modifiedCount,
+        groupName: '',
+        message: `${updateResult.modifiedCount} contact(s) removed from groups.`
+      });
+    }
+
+    const trimmedName = groupName.trim();
+
+    // Ensure group exists in ContactGroup
+    let group = await ContactGroup.findOne({
+      userId,
+      name: { $regex: new RegExp(`^${trimmedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+    });
+
+    if (!group) {
+      group = await ContactGroup.create({
+        userId,
+        name: trimmedName,
+        description: '',
+        contactCount: 0
+      });
+    }
+
+    const actualGroupName = group.name;
+
+    const updateResult = await Contact.updateMany(
+      { _id: { $in: contactIds }, userId },
+      { $set: { group: actualGroupName } }
+    );
+
+    // Sync accurate contactCount
+    const totalCount = await Contact.countDocuments({ userId, group: actualGroupName });
+    group.contactCount = totalCount;
+    await group.save();
+
+    return res.json({
+      success: true,
+      assignedCount: updateResult.modifiedCount,
+      groupName: actualGroupName,
+      totalContacts: totalCount,
+      message: `${updateResult.modifiedCount} contact(s) successfully assigned to group "${actualGroupName}".`
+    });
+  } catch (err) {
+    console.error('Error assigning contacts to group:', err);
+    return res.status(500).json({ message: err.message || 'Failed to assign contacts to group' });
   }
 };
 
 export const deleteGroup = async (req, res) => {
   try {
-    await ContactGroup.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
-    return res.json({ message: 'Group removed' });
+    const group = await ContactGroup.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
+    if (group) {
+      // Unassign contacts that were in this group
+      await Contact.updateMany(
+        { userId: req.user._id, group: group.name },
+        { $set: { group: '' } }
+      );
+    }
+    return res.json({ message: 'Group removed and contacts unassigned' });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }
