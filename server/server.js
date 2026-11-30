@@ -1,6 +1,6 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
@@ -21,7 +21,7 @@ import notificationRoutes from './routes/notificationRoutes.js';
 import { initScheduler } from './jobs/cronScheduler.js';
 import { seedInitialData } from './utils/seeder.js';
 
-dotenv.config();
+
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

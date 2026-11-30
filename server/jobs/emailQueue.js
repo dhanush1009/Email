@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { Queue, Worker } from 'bullmq';
 import IORedis from 'ioredis';
 import Campaign from '../models/Campaign.js';
@@ -17,12 +18,12 @@ let queueWorker = null;
 try {
   const connection = new IORedis(redisUrl, {
     maxRetriesPerRequest: null,
-    connectTimeout: 2000,
+    connectTimeout: 10000,
     retryStrategy: (times) => {
-      if (times > 2) {
-        return null; // Stop retrying if not found
+      if (times > 5) {
+        return null;
       }
-      return 1000;
+      return Math.min(times * 1000, 3000);
     }
   });
 
