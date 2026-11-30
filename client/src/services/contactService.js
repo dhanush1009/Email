@@ -45,6 +45,11 @@ export const contactService = {
     return res.data;
   },
 
+  getCategoryStats: async () => {
+    const res = await api.get('/contacts/categories/stats');
+    return res.data;
+  },
+
   createGroup: async (groupData) => {
     const res = await api.post('/contacts/groups', groupData);
     return res.data;

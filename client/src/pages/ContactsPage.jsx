@@ -31,6 +31,13 @@ const ContactsPage = () => {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('All');
+  const [selectedCategory, setSelectedCategory] = useState('All');
+  const [categoryStats, setCategoryStats] = useState({
+    totalAcrossAll: 0,
+    categoryCounts: { 'Real Estate': 0, 'Video Editing': 0 },
+    categories: ['Real Estate', 'Video Editing'],
+    verificationCounts: {}
+  });
   const [selectedTag, setSelectedTag] = useState('All');
 
   // Modal States
@@ -48,6 +55,7 @@ const ContactsPage = () => {
     jobTitle: '',
     phone: '',
     group: '',
+    category: 'Real Estate',
     tags: '',
     customFields: ''
   });
@@ -77,12 +85,18 @@ const ContactsPage = () => {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [contactsRes, groupsRes] = await Promise.all([
-        contactService.getContacts({ search, group: selectedGroup !== 'All' ? selectedGroup : undefined }),
-        contactService.getGroups()
+      const [contactsRes, groupsRes, catStatsRes] = await Promise.all([
+        contactService.getContacts({
+          search,
+          group: selectedGroup !== 'All' ? selectedGroup : undefined,
+          category: selectedCategory !== 'All' ? selectedCategory : undefined
+        }),
+        contactService.getGroups(),
+        contactService.getCategoryStats().catch(() => null)
       ]);
       setContacts(contactsRes.contacts || []);
       setGroups(groupsRes.groups || []);
+      if (catStatsRes) setCategoryStats(catStatsRes);
     } catch (err) {
       console.error('Failed to load contacts:', err);
     } finally {
@@ -92,7 +106,7 @@ const ContactsPage = () => {
 
   useEffect(() => {
     loadData();
-  }, [selectedGroup]);
+  }, [selectedGroup, selectedCategory]);
 
   // Debounced Search
   useEffect(() => {
@@ -112,6 +126,7 @@ const ContactsPage = () => {
       jobTitle: '',
       phone: '',
       group: '',
+      category: selectedCategory !== 'All' ? selectedCategory : 'Real Estate',
       tags: '',
       customFields: ''
     });
@@ -128,6 +143,7 @@ const ContactsPage = () => {
       jobTitle: contact.jobTitle || '',
       phone: contact.phone || '',
       group: contact.group || '',
+      category: contact.category || contact.group || 'General',
       tags: Array.isArray(contact.tags) ? contact.tags.join(', ') : '',
       customFields: contact.customFields ? JSON.stringify(contact.customFields, null, 2) : ''
     });
@@ -314,6 +330,129 @@ const ContactsPage = () => {
         </div>
       </div>
 
+      {/* Category Summary KPI Cards (Requirement 2) */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
+          <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Total Across All Categories</span>
+          <div className="text-xl font-extrabold text-slate-900 mt-0.5">{categoryStats.totalAcrossAll || contacts.length}</div>
+          <span className="text-[11px] text-slate-500 mt-0.5 block">Overall audience database</span>
+        </div>
+
+        <div
+          onClick={() => setSelectedCategory('Real Estate')}
+          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+            selectedCategory === 'Real Estate'
+              ? 'bg-purple-50/70 border-purple-300 ring-2 ring-purple-500/20 shadow-sm'
+              : 'bg-white border-slate-200/80 hover:border-purple-200 hover:bg-purple-50/20 shadow-xs'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] uppercase font-bold tracking-wider text-purple-600">Real Estate Emails</span>
+            <span className="text-sm">🏢</span>
+          </div>
+          <div className="text-xl font-extrabold text-purple-900 mt-0.5">
+            {categoryStats.categoryCounts?.['Real Estate'] || 0}
+          </div>
+          <span className="text-[11px] text-purple-600 font-medium mt-0.5 block">
+            {selectedCategory === 'Real Estate' ? '✓ Currently filtered' : 'Click to filter'}
+          </span>
+        </div>
+
+        <div
+          onClick={() => setSelectedCategory('Video Editing')}
+          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+            selectedCategory === 'Video Editing'
+              ? 'bg-indigo-50/70 border-indigo-300 ring-2 ring-indigo-500/20 shadow-sm'
+              : 'bg-white border-slate-200/80 hover:border-indigo-200 hover:bg-indigo-50/20 shadow-xs'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] uppercase font-bold tracking-wider text-indigo-600">Video Editing Emails</span>
+            <span className="text-sm">🎬</span>
+          </div>
+          <div className="text-xl font-extrabold text-indigo-900 mt-0.5">
+            {categoryStats.categoryCounts?.['Video Editing'] || 0}
+          </div>
+          <span className="text-[11px] text-indigo-600 font-medium mt-0.5 block">
+            {selectedCategory === 'Video Editing' ? '✓ Currently filtered' : 'Click to filter'}
+          </span>
+        </div>
+
+        <div className="bg-white p-4 rounded-2xl border border-emerald-200/80 shadow-xs bg-emerald-50/10">
+          <span className="text-[10px] uppercase font-bold tracking-wider text-emerald-600">Verified Valid Mailboxes</span>
+          <div className="text-xl font-extrabold text-emerald-700 mt-0.5">
+            {categoryStats.verificationCounts?.Valid || contacts.filter((c) => c.verificationStatus === 'Valid').length}
+          </div>
+          <span className="text-[11px] text-emerald-600 mt-0.5 block">100% deliverable</span>
+        </div>
+      </div>
+
+      {/* Category Tabs Filter Bar (Requirement 1 & 2) */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        <button
+          type="button"
+          onClick={() => setSelectedCategory('All')}
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
+            selectedCategory === 'All'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          All Categories ({categoryStats.totalAcrossAll || contacts.length})
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSelectedCategory('Real Estate')}
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap ${
+            selectedCategory === 'Real Estate'
+              ? 'bg-purple-600 text-white shadow-xs'
+              : 'bg-white border border-slate-200 text-purple-700 hover:bg-purple-50'
+          }`}
+        >
+          <span>🏢 Real Estate</span>
+          <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-purple-100 text-purple-800">
+            {categoryStats.categoryCounts?.['Real Estate'] || 0}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSelectedCategory('Video Editing')}
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap ${
+            selectedCategory === 'Video Editing'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white border border-slate-200 text-indigo-700 hover:bg-indigo-50'
+          }`}
+        >
+          <span>🎬 Video Editing</span>
+          <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-indigo-100 text-indigo-800">
+            {categoryStats.categoryCounts?.['Video Editing'] || 0}
+          </span>
+        </button>
+
+        {/* Dynamic extra categories */}
+        {Object.entries(categoryStats.categoryCounts || {})
+          .filter(([cat]) => cat !== 'Real Estate' && cat !== 'Video Editing' && cat !== 'General' && cat)
+          .map(([cat, count]) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setSelectedCategory(cat)}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                selectedCategory === cat
+                  ? 'bg-brand-600 text-white shadow-xs'
+                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <span>📁 {cat}</span>
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-100 text-slate-600 font-mono">
+                {count}
+              </span>
+            </button>
+          ))}
+      </div>
+
       {/* Filter and Search Bar */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-card flex flex-col sm:flex-row items-center justify-between gap-3">
         <div className="relative w-full sm:w-80">
@@ -334,7 +473,7 @@ const ContactsPage = () => {
             onChange={(e) => setSelectedGroup(e.target.value)}
             className="px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 text-slate-700"
           >
-            <option value="All">All Groups ({contacts.length})</option>
+            <option value="All">All Groups</option>
             {groups.map((g) => (
               <option key={g._id || g.name} value={g.name}>
                 {g.name}
@@ -365,6 +504,7 @@ const ContactsPage = () => {
                   />
                 </th>
                 <th className="py-3 px-4">Contact</th>
+                <th className="py-3 px-4">Category</th>
                 <th className="py-3 px-4">Company & Role</th>
                 <th className="py-3 px-4">Group / Tags</th>
                 <th className="py-3 px-4">Status</th>
@@ -401,6 +541,21 @@ const ContactsPage = () => {
                           {c.firstName || c.lastName ? `${c.firstName || ''} ${c.lastName || ''}`.trim() : 'Unnamed Contact'}
                         </div>
                         <div className="text-[11px] text-slate-500">{c.email}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        {c.category === 'Real Estate' ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200 shadow-xs">
+                            🏢 Real Estate
+                          </span>
+                        ) : c.category === 'Video Editing' ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200 shadow-xs">
+                            🎬 Video Editing
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-semibold bg-slate-100 text-slate-700">
+                            {c.category || c.group || 'General'}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <div className="text-slate-800 font-semibold">{c.company || c.companyName || '—'}</div>
@@ -497,7 +652,7 @@ const ContactsPage = () => {
                 })
               ) : (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-400">
+                  <td colSpan={8} className="py-12 text-center text-slate-400">
                     <Users className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                     <span>No contacts found. Click "Add Contact" or "Import CSV" to populate your audience.</span>
                   </td>
@@ -578,6 +733,20 @@ const ContactsPage = () => {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Email Category <span className="text-purple-600 font-bold">*</span>
+              </label>
+              <select
+                value={formData.category}
+                onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+              >
+                <option value="Real Estate">🏢 Real Estate</option>
+                <option value="Video Editing">🎬 Video Editing</option>
+                <option value="General">📁 General</option>
+              </select>
+            </div>
+            <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Group</label>
               <select
                 value={formData.group}
@@ -592,16 +761,17 @@ const ContactsPage = () => {
                 ))}
               </select>
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Tags (comma separated)</label>
-              <input
-                type="text"
-                value={formData.tags}
-                onChange={(e) => setFormData({ ...formData, tags: e.target.value })}
-                placeholder="vip, dev, leads2026"
-                className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
-              />
-            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Tags (comma separated)</label>
+            <input
+              type="text"
+              value={formData.tags}
+              onChange={(e) => setFormData({ ...formData, tags: e.target.value })}
+              placeholder="vip, dev, leads2026"
+              className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 focus:border-brand-500"
+            />
           </div>
 
           <div>

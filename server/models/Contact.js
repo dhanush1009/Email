@@ -54,6 +54,12 @@ const contactSchema = new mongoose.Schema(
       trim: true,
       default: ''
     },
+    category: {
+      type: String,
+      trim: true,
+      default: 'General',
+      index: true
+    },
     tags: [
       {
         type: String,
@@ -179,6 +185,7 @@ const contactSchema = new mongoose.Schema(
 // Compound index to ensure uniqueness of email per user
 contactSchema.index({ userId: 1, email: 1 }, { unique: true });
 contactSchema.index({ userId: 1, group: 1 });
+contactSchema.index({ userId: 1, category: 1 });
 contactSchema.index({ userId: 1, isUnsubscribed: 1, isBounced: 1 });
 contactSchema.index({ userId: 1, importBatchId: 1 });
 

@@ -31,7 +31,7 @@ export const analyzeUpload = async (req, res) => {
 
 export const confirmSmartImport = async (req, res) => {
   try {
-    const { contacts, group, filename } = req.body;
+    const { contacts, group, category, filename } = req.body;
 
     if (!Array.isArray(contacts) || contacts.length === 0) {
       return res.status(400).json({ message: 'No contacts selected for import.' });
@@ -41,6 +41,7 @@ export const confirmSmartImport = async (req, res) => {
       userId: req.user._id,
       contacts,
       group: group || '',
+      category: category || group || 'General',
       filename: filename || 'Smart Excel Import'
     });
 

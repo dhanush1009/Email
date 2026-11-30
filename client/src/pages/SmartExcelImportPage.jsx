@@ -18,6 +18,7 @@ import {
   RefreshCw,
   FolderPlus,
   Table,
+  Tag,
   Check,
   X
 } from 'lucide-react';
@@ -36,6 +37,12 @@ const SmartExcelImportPage = () => {
   const [isDragging, setIsDragging] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+
+  // Category state (Real Estate, Video Editing, or Custom)
+  const [selectedCategory, setSelectedCategory] = useState('Real Estate');
+  const [customCategory, setCustomCategory] = useState('');
+  const [isCustomCategory, setIsCustomCategory] = useState(false);
+  const activeCategory = isCustomCategory ? (customCategory.trim() || 'General') : selectedCategory;
 
   // Extracted Data & Analysis
   const [analysisResult, setAnalysisResult] = useState(null);
@@ -217,7 +224,8 @@ const SmartExcelImportPage = () => {
     try {
       const res = await smartImportService.confirmImport({
         contacts: validContactsToImport,
-        group: targetGroup,
+        group: targetGroup || activeCategory,
+        category: activeCategory,
         filename: file?.name || 'Smart Excel Import'
       });
 
@@ -283,6 +291,82 @@ const SmartExcelImportPage = () => {
           </button>
         )}
       </div>
+
+      {/* Category Selection Section (Requirement 1 & 3) */}
+      {!file && (
+        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-card space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                <Tag className="w-4 h-4 text-brand-600" />
+                Step 1: Select Target Email Category for this File
+              </span>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Emails uploaded under this category are kept completely separate and never mixed with other categories.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 font-medium">Selected Category:</span>
+              <span className="text-xs font-extrabold px-3 py-1 rounded-xl bg-brand-50 text-brand-700 border border-brand-200 shadow-xs">
+                {activeCategory}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => { setSelectedCategory('Real Estate'); setIsCustomCategory(false); }}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+                !isCustomCategory && selectedCategory === 'Real Estate'
+                  ? 'bg-purple-600 text-white shadow-md shadow-purple-500/20 ring-2 ring-purple-600/20'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
+            >
+              <span>🏢 Real Estate</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => { setSelectedCategory('Video Editing'); setIsCustomCategory(false); }}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+                !isCustomCategory && selectedCategory === 'Video Editing'
+                  ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/20 ring-2 ring-indigo-600/20'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
+            >
+              <span>🎬 Video Editing</span>
+            </button>
+
+            {!isCustomCategory ? (
+              <button
+                type="button"
+                onClick={() => setIsCustomCategory(true)}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors"
+              >
+                + Custom Category
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  placeholder="e.g. E-Commerce, SaaS, Marketing"
+                  value={customCategory}
+                  onChange={(e) => setCustomCategory(e.target.value)}
+                  className="px-3 py-1.5 text-xs bg-white border border-brand-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 w-48"
+                />
+                <button
+                  type="button"
+                  onClick={() => setIsCustomCategory(false)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Upload Dropzone Section (Shown if no file or reset) */}
       {!file && (
@@ -405,15 +489,22 @@ const SmartExcelImportPage = () => {
             )}
           </div>
 
-          {/* KPI Summary Metric Cards */}
+          {/* KPI Summary Metric Cards (Requirement 3: Total, New, Duplicate, Valid, Invalid, Category) */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Total Rows</span>
+              <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Total Uploaded</span>
               <div className="text-lg font-extrabold text-slate-900 mt-0.5">{summary.totalRows}</div>
             </div>
 
+            <div className="bg-white p-4 rounded-xl border border-blue-200 shadow-xs bg-blue-50/20">
+              <span className="text-[10px] uppercase font-bold tracking-wider text-blue-600">New Emails</span>
+              <div className="text-lg font-extrabold text-blue-700 mt-0.5">
+                {summary.newEmails !== undefined ? summary.newEmails : Math.max(0, summary.validEmails - summary.duplicateEmails)}
+              </div>
+            </div>
+
             <div className="bg-white p-4 rounded-xl border border-emerald-200 shadow-xs bg-emerald-50/20">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-emerald-600">Valid Emails</span>
+              <span className="text-[10px] uppercase font-bold tracking-wider text-emerald-600">Valid Mailboxes</span>
               <div className="text-lg font-extrabold text-emerald-700 mt-0.5">{summary.validEmails}</div>
             </div>
 
@@ -427,19 +518,18 @@ const SmartExcelImportPage = () => {
               <div className="text-lg font-extrabold text-rose-700 mt-0.5">{summary.invalidEmails}</div>
             </div>
 
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Missing Names</span>
-              <div className="text-lg font-extrabold text-slate-700 mt-0.5">{summary.missingNames}</div>
-            </div>
-
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Missing Companies</span>
-              <div className="text-lg font-extrabold text-slate-700 mt-0.5">{summary.missingCompanyNames}</div>
+            <div className="bg-white p-4 rounded-xl border border-purple-200 shadow-xs bg-purple-50/20">
+              <span className="text-[10px] uppercase font-bold tracking-wider text-purple-600">Target Category</span>
+              <div className="text-sm font-extrabold text-purple-800 mt-1 truncate" title={activeCategory}>
+                {activeCategory}
+              </div>
             </div>
 
             <div className="bg-white p-4 rounded-xl border border-brand-200 shadow-xs bg-brand-50/20 col-span-2 sm:col-span-1">
               <span className="text-[10px] uppercase font-bold tracking-wider text-brand-600">To Import</span>
-              <div className="text-lg font-extrabold text-brand-700 mt-0.5">{contacts.length}</div>
+              <div className="text-lg font-extrabold text-brand-700 mt-0.5">
+                {contacts.filter((c) => c.isValidEmail).length}
+              </div>
             </div>
           </div>
 
@@ -831,9 +921,9 @@ const SmartExcelImportPage = () => {
               </span>
             </div>
             <div>
-              <span className="text-slate-400 block">Assigned Group:</span>
-              <span className="text-base font-extrabold text-slate-800">
-                {finalReport.group || 'General Audience'}
+              <span className="text-slate-400 block">Assigned Category:</span>
+              <span className="text-base font-extrabold text-purple-700">
+                {finalReport.category || activeCategory || 'General'}
               </span>
             </div>
           </div>

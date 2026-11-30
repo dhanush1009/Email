@@ -20,7 +20,9 @@ export const getDashboardStats = async (req, res) => {
       scheduledCampaigns,
       campaignAgg,
       recentCampaigns,
-      logsByDay
+      logsByDay,
+      categoryAgg,
+      verificationAgg
     ] = await Promise.all([
       Contact.countDocuments({ userId }),
       Campaign.countDocuments({ userId }),
@@ -53,6 +55,30 @@ export const getDashboardStats = async (req, res) => {
           }
         },
         { $sort: { _id: 1 } }
+      ]),
+      Contact.aggregate([
+        { $match: { userId } },
+        {
+          $group: {
+            _id: {
+              $cond: [
+                { $and: [{ $ne: ['$category', ''] }, { $ne: ['$category', null] }] },
+                '$category',
+                { $cond: [{ $and: [{ $ne: ['$group', ''] }, { $ne: ['$group', null] }] }, '$group', 'General'] }
+              ]
+            },
+            count: { $sum: 1 }
+          }
+        }
+      ]),
+      Contact.aggregate([
+        { $match: { userId } },
+        {
+          $group: {
+            _id: { $ifNull: ['$verificationStatus', 'Unverified'] },
+            count: { $sum: 1 }
+          }
+        }
       ])
     ]);
 
@@ -63,6 +89,35 @@ export const getDashboardStats = async (req, res) => {
 
     const deliveryRate = sent > 0 ? (delivered / sent) * 100 : 0;
     const openRate = delivered > 0 ? (opened / delivered) * 100 : 0;
+
+    // Process category counts
+    let realEstateEmails = 0;
+    let videoEditingEmails = 0;
+    const categoryDistribution = [];
+
+    categoryAgg.forEach((cat) => {
+      const name = cat._id || 'General';
+      if (/real\s*estate/i.test(name)) {
+        realEstateEmails += cat.count;
+      } else if (/video\s*edit/i.test(name)) {
+        videoEditingEmails += cat.count;
+      }
+      categoryDistribution.push({ name, count: cat.count });
+    });
+
+    // Process verification counts
+    let validEmails = 0;
+    let invalidEmails = 0;
+    let duplicateEmails = 0;
+    let pendingVerification = 0;
+
+    verificationAgg.forEach((v) => {
+      const status = (v._id || '').toLowerCase();
+      if (status === 'valid') validEmails += v.count;
+      else if (status === 'invalid') invalidEmails += v.count;
+      else if (status === 'duplicate') duplicateEmails += v.count;
+      else if (status === 'unverified' || status === 'unknown') pendingVerification += v.count;
+    });
 
     // Format activity chart data
     const activityChart = logsByDay.map(d => ({
@@ -89,6 +144,14 @@ export const getDashboardStats = async (req, res) => {
     return res.json({
       stats: {
         totalContacts,
+        totalEmails: totalContacts,
+        realEstateEmails,
+        videoEditingEmails,
+        validEmails,
+        invalidEmails,
+        duplicateEmails,
+        pendingVerification,
+        categoryDistribution,
         totalCampaigns,
         emailsSent: sent,
         emailsDelivered: delivered,

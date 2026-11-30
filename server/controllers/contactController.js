@@ -12,11 +12,15 @@ const isValidEmail = (email) => {
 
 export const getContacts = async (req, res) => {
   try {
-    const { search, group, verificationStatus, page = 1, limit = 100 } = req.query;
+    const { search, group, category, verificationStatus, page = 1, limit = 100 } = req.query;
     const query = { userId: req.user._id };
 
     if (group && group !== 'All') {
       query.group = group;
+    }
+
+    if (category && category !== 'All') {
+      query.category = { $regex: new RegExp(`^${category}$`, 'i') };
     }
 
     if (verificationStatus && verificationStatus !== 'All') {
@@ -58,7 +62,7 @@ export const getContact = async (req, res) => {
 
 export const createContact = async (req, res) => {
   try {
-    const { email, firstName, lastName, company, jobTitle, phone, group, tags, customFields } = req.body;
+    const { email, firstName, lastName, company, jobTitle, phone, group, category, tags, customFields } = req.body;
 
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({ message: 'A valid email address is required.' });
@@ -69,6 +73,8 @@ export const createContact = async (req, res) => {
       return res.status(400).json({ message: 'A contact with this email already exists in your audience.' });
     }
 
+    const assignedCategory = category || group || 'General';
+
     const contact = await Contact.create({
       userId: req.user._id,
       email: email.toLowerCase().trim(),
@@ -78,7 +84,8 @@ export const createContact = async (req, res) => {
       companyName: company || '',
       jobTitle: jobTitle || '',
       phone: phone || '',
-      group: group || '',
+      group: group || assignedCategory,
+      category: assignedCategory,
       tags: Array.isArray(tags) ? tags : [],
       customFields: customFields || {}
     });
@@ -102,7 +109,7 @@ export const updateContact = async (req, res) => {
     const contact = await Contact.findOne({ _id: req.params.id, userId: req.user._id });
     if (!contact) return res.status(404).json({ message: 'Contact not found' });
 
-    const { email, firstName, lastName, company, jobTitle, phone, group, tags, customFields } = req.body;
+    const { email, firstName, lastName, company, jobTitle, phone, group, category, tags, customFields } = req.body;
 
     if (email && !isValidEmail(email)) {
       return res.status(400).json({ message: 'Invalid email format' });
@@ -123,6 +130,7 @@ export const updateContact = async (req, res) => {
     if (jobTitle !== undefined) contact.jobTitle = jobTitle;
     if (phone !== undefined) contact.phone = phone;
     if (group !== undefined) contact.group = group;
+    if (category !== undefined) contact.category = category;
     if (tags !== undefined) contact.tags = tags;
     if (customFields !== undefined) contact.customFields = customFields;
     if (req.body.isUnsubscribed !== undefined) contact.isUnsubscribed = req.body.isUnsubscribed;
@@ -296,6 +304,80 @@ export const deleteGroup = async (req, res) => {
   try {
     await ContactGroup.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
     return res.json({ message: 'Group removed' });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+};
+
+/**
+ * Get aggregated category counts and verification breakdown for Contact Page
+ */
+export const getCategoryStats = async (req, res) => {
+  try {
+    const userId = req.user._id;
+
+    const [totalAcrossAll, categoryAgg, verificationAgg] = await Promise.all([
+      Contact.countDocuments({ userId }),
+      Contact.aggregate([
+        { $match: { userId } },
+        {
+          $group: {
+            _id: {
+              $cond: [
+                { $and: [{ $ne: ['$category', ''] }, { $ne: ['$category', null] }] },
+                '$category',
+                { $cond: [{ $and: [{ $ne: ['$group', ''] }, { $ne: ['$group', null] }] }, '$group', 'General'] }
+              ]
+            },
+            count: { $sum: 1 }
+          }
+        },
+        { $sort: { count: -1 } }
+      ]),
+      Contact.aggregate([
+        { $match: { userId } },
+        {
+          $group: {
+            _id: { $ifNull: ['$verificationStatus', 'Unverified'] },
+            count: { $sum: 1 }
+          }
+        }
+      ])
+    ]);
+
+    const categoryCounts = {
+      'Real Estate': 0,
+      'Video Editing': 0
+    };
+
+    categoryAgg.forEach((item) => {
+      if (item._id) {
+        categoryCounts[item._id] = item.count;
+      }
+    });
+
+    const verificationCounts = {
+      Valid: 0,
+      Invalid: 0,
+      Risky: 0,
+      'Role-Based': 0,
+      'Catch-All': 0,
+      Unknown: 0,
+      Unverified: 0
+    };
+
+    verificationAgg.forEach((item) => {
+      if (item._id) {
+        verificationCounts[item._id] = item.count;
+      }
+    });
+
+    return res.json({
+      totalAcrossAll,
+      categoryCounts,
+      categories: Object.keys(categoryCounts),
+      verificationCounts
+    });
   } catch (err) {
     return res.status(500).json({ message: err.message });
   }

@@ -54,7 +54,7 @@ export const analyzeAndVerifyFile = async (req, res) => {
  */
 export const confirmVerifiedImport = async (req, res) => {
   try {
-    const { contacts, group = '', filename = 'Verified Import', includeRoleBased = false, includeRisky = false } = req.body;
+    const { contacts, group = '', category = '', filename = 'Verified Import', includeRoleBased = false, includeRisky = false } = req.body;
 
     if (!Array.isArray(contacts) || contacts.length === 0) {
       return res.status(400).json({ message: 'No contacts selected for import.' });
@@ -144,7 +144,8 @@ export const confirmVerifiedImport = async (req, res) => {
         lastName: lName,
         company: item.company || '',
         companyName: item.company || '',
-        group: group ? group.trim() : '',
+        group: group ? group.trim() : (category ? category.trim() : ''),
+        category: category ? category.trim() : (group ? group.trim() : 'General'),
         importSourceFile: filename,
         importBatchId: batchId,
         verificationStatus: item.status,

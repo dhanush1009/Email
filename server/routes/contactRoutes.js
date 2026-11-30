@@ -9,7 +9,8 @@ import {
   importContacts,
   getGroups,
   createGroup,
-  deleteGroup
+  deleteGroup,
+  getCategoryStats
 } from '../controllers/contactController.js';
 import { authenticateJWT } from '../middleware/auth.js';
 import { uploadFile } from '../middleware/upload.js';
@@ -26,6 +27,8 @@ router.post('/import', uploadFile.single('file'), importContacts);
 router.get('/groups', getGroups);
 router.post('/groups', createGroup);
 router.delete('/groups/:id', deleteGroup);
+
+router.get('/categories/stats', getCategoryStats);
 
 router.get('/:id', getContact);
 router.put('/:id', updateContact);

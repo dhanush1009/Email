@@ -306,15 +306,22 @@ export const excelExtractorService = {
     const validEmails = verifiedContacts.filter((c) => c.status === 'Valid' || c.status === 'Role-Based').length;
     const duplicateEmails = verifiedContacts.filter((c) => c.isDuplicate).length;
     const invalidEmails = verifiedContacts.filter((c) => c.status === 'Invalid').length;
+    const riskyEmails = verifiedContacts.filter((c) => c.status === 'Risky').length;
+    const unknownEmails = verifiedContacts.filter((c) => c.status === 'Unknown' || c.status === 'Catch-All').length;
+    const newEmails = verifiedContacts.filter((c) => !c.isDuplicate && (c.status === 'Valid' || c.status === 'Role-Based')).length;
     const missingNames = verifiedContacts.filter((c) => c.isMissingName).length;
     const missingCompanyNames = verifiedContacts.filter((c) => c.isMissingCompany).length;
     const successfullyExtracted = validEmails;
 
     const summary = {
       totalRows: rawRows.length,
+      totalEmailsCount: rawRows.length,
+      newEmails,
       validEmails,
       duplicateEmails,
       invalidEmails,
+      riskyEmails,
+      unknownEmails,
       missingNames,
       missingCompanyNames,
       successfullyExtracted
@@ -336,12 +343,13 @@ export const excelExtractorService = {
   /**
    * Save confirmed contacts into the existing Contact management system
    */
-  confirmImport: async ({ userId, contacts, group = '', filename = '' }) => {
+  confirmImport: async ({ userId, contacts, group = '', category = '', filename = '' }) => {
     if (!Array.isArray(contacts) || contacts.length === 0) {
       throw new Error('No valid contacts to import.');
     }
 
     const batchId = `import-${Date.now()}`;
+    const assignedCategory = category || group || 'General';
     let importedCount = 0;
     let skippedCount = 0;
 
@@ -369,7 +377,8 @@ export const excelExtractorService = {
         lastName: c.lastName || (c.name ? c.name.split(' ').slice(1).join(' ') : ''),
         company: c.company || '',
         companyName: c.company || '',
-        group: group || '',
+        group: group || assignedCategory,
+        category: assignedCategory,
         verificationStatus: c.status || 'Valid',
         verificationReason: c.verificationReason || 'Verified via Smart Excel Import',
         importSourceFile: filename || 'Smart Excel Import',
@@ -392,7 +401,8 @@ export const excelExtractorService = {
       importedCount,
       skippedCount,
       batchId,
-      group
+      group,
+      category: assignedCategory
     };
   }
 };

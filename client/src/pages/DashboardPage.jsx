@@ -14,7 +14,13 @@ import {
   RefreshCw,
   Sparkles,
   MailCheck,
-  Calendar
+  Calendar,
+  Building2,
+  Video,
+  Copy,
+  HelpCircle,
+  Mail,
+  FolderKanban
 } from 'lucide-react';
 import StatCard from '../components/common/StatCard';
 import { analyticsService } from '../services/analyticsService';
@@ -118,7 +124,78 @@ const DashboardPage = () => {
         </div>
       </div>
 
-      {/* Primary KPI Grid (Requirement 4) */}
+      {/* Requirement 5: Email Categories & Verification Statistics (7 Cards) */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <FolderKanban className="w-4 h-4 text-brand-600" />
+            <h2 className="text-sm font-extrabold uppercase tracking-wider text-slate-800">
+              Email Category & Verification Breakdown
+            </h2>
+          </div>
+          <Link
+            to="/contacts"
+            className="text-xs font-semibold text-brand-600 hover:text-brand-700 flex items-center gap-1 transition-colors"
+          >
+            <span>View All in Contacts</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-3">
+          <StatCard
+            title="Total Emails"
+            value={formatNumber(stats?.totalEmails ?? stats?.totalContacts ?? 0)}
+            icon={Mail}
+            color="brand"
+            subtitle="All categories combined"
+          />
+          <StatCard
+            title="Real Estate"
+            value={formatNumber(stats?.realEstateEmails || 0)}
+            icon={Building2}
+            color="purple"
+            subtitle="Real Estate list"
+          />
+          <StatCard
+            title="Video Editing"
+            value={formatNumber(stats?.videoEditingEmails || 0)}
+            icon={Video}
+            color="indigo"
+            subtitle="Video Editing list"
+          />
+          <StatCard
+            title="Valid Emails"
+            value={formatNumber(stats?.validEmails || 0)}
+            icon={CheckCircle2}
+            color="emerald"
+            subtitle="Deliverable mailboxes"
+          />
+          <StatCard
+            title="Invalid Emails"
+            value={formatNumber(stats?.invalidEmails || 0)}
+            icon={XCircle}
+            color="rose"
+            subtitle="Non-existent / dead MX"
+          />
+          <StatCard
+            title="Duplicate Emails"
+            value={formatNumber(stats?.duplicateEmails || 0)}
+            icon={Copy}
+            color="amber"
+            subtitle="Duplicates excluded"
+          />
+          <StatCard
+            title="Pending Verify"
+            value={formatNumber(stats?.pendingVerification || 0)}
+            icon={HelpCircle}
+            color="slate"
+            subtitle="Unverified / unknown"
+          />
+        </div>
+      </div>
+
+      {/* Primary KPI Grid (Campaign & Delivery Performance) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           title="Total Contacts"
