@@ -158,6 +158,15 @@ export const replyMonitorService = {
 
       try {
         connection = await imaps.connect(imapConfig);
+        // Guard against unhandled EventEmitter 'error' events on async socket drops (e.g. ECONNRESET)
+        connection.on('error', (imapErr) => {
+          console.warn(`[ReplyMonitor IMAP Stream Warning for ${emailUser}]:`, imapErr?.message || imapErr);
+        });
+        if (connection.imap && typeof connection.imap.on === 'function') {
+          connection.imap.on('error', (imapErr) => {
+            console.warn(`[ReplyMonitor IMAP Socket Warning for ${emailUser}]:`, imapErr?.message || imapErr);
+          });
+        }
         await connection.openBox('INBOX');
 
         // Incremental checkpoint: sync from lastSyncedAt minus 15m buffer (or 7 days initially)

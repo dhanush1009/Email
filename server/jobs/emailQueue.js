@@ -47,6 +47,12 @@ export const getQueueHealthStatus = () => ({
 
 export const getRedisClient = () => (isRedisAvailable ? redisClient : null);
 
+export const closeQueueConnections = async () => {
+  try { await queueWorker?.close(); } catch (_) {}
+  try { await emailQueue?.close(); } catch (_) {}
+  try { redisClient?.disconnect(); } catch (_) {}
+};
+
 /**
  * Recover unfinished jobs when Redis reconnects after downtime or backend restart
  */
@@ -92,7 +98,7 @@ export const recoverUnfinishedQueueJobs = async () => {
             logId: log._id.toString()
           },
           {
-            jobId: `camp_${camp._id}_rec_${log.contactId}`,
+            jobId: `camp_${camp._id}_rec_${log.contactId}_log_${log._id}`,
             attempts: 4,
             backoff: { type: 'exponential', delay: 5000 },
             removeOnComplete: 500,

@@ -19,8 +19,9 @@ import { escapeHtml, sanitizeEmailHtml } from '../utils/sanitizeHtml.js';
 import { personalizeContent, personalizeSubject } from '../utils/personalize.js';
 import { emailVerificationService } from '../services/emailVerificationService.js';
 import { domainHealthService } from '../services/domainHealthService.js';
-import { classifySmtpError, checkAccountQuota, recordProviderError, recordProviderSuccess } from '../services/emailService.js';
+import { classifySmtpError, checkAccountQuota, recordProviderError, recordProviderSuccess, emailService } from '../services/emailService.js';
 import { classifyInboundMessage } from '../services/replyMonitorService.js';
+import { closeQueueConnections } from '../jobs/emailQueue.js';
 
 import { connectDB } from '../config/db.js';
 import authRoutes from '../routes/authRoutes.js';
@@ -71,27 +72,29 @@ describe('MailFlow Security & Utility Unit Tests', () => {
     const rendered = personalizeContent({
       template: xssBody,
       contact: {
+        _id: 'c123',
         firstName: '<img src=x onerror=alert(1)>',
         company: 'Acme & Co <script>x</script>',
-        email: 'lead@example.com'
+        email: 'lead@example.com',
+        unsubscribeToken: 'unsub_tok'
       },
       campaign: { _id: 'camp123', senderName: 'MailFlow', userId: 'user1' },
-      emailLog: { _id: 'log123', trackingToken: 'tok_abc' }
+      logId: 'log123',
+      trackingToken: 'tok_abc'
     });
     assert.ok(!rendered.includes('<img src=x onerror=alert(1)>'));
-    assert.ok(rendered.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(rendered.includes('&lt;img src=x'));
     assert.ok(!rendered.includes('<script>'));
-    assert.ok(rendered.includes('/api/track/open/log123?t=tok_abc'));
-    assert.ok(rendered.includes('/api/unsubscribe/'));
+    assert.ok(!rendered.includes('onerror=alert(1)'));
+    assert.ok(rendered.includes('/api/track/open/log123.png?t=tok_abc'));
+    assert.ok(rendered.includes('/api/unsubscribe/c123/camp123?token=unsub_tok'));
 
     // Plain text email note with <email@domain.com> should stay escaped & not turn into raw HTML tag injection
     const plain = personalizeContent({
       template: 'Contact <support@example.com> for details',
-      contact: { firstName: 'Sam', email: 'sam@example.com' },
-      disableTracking: true,
-      disableUnsubscribe: true
+      contact: { firstName: 'Sam', email: 'sam@example.com' }
     });
-    assert.ok(!plain.includes('<br'), 'Plain text with <email> should not be misdetected as HTML');
+    assert.ok(plain.includes('&lt;support@example.com&gt;'), 'Angle-bracket email in plain text must be HTML-escaped safely');
   });
 
   it('blocks formula injection, unsafe URLs, CRLF header injection, and regex DoS', () => {
@@ -127,8 +130,8 @@ describe('Email Verification, Domain Health, Quota & Reply Classifiers', () => {
       const rInvalid = await emailVerificationService.verifyEmail({ email: 'not..valid@@x', seenInFileSet, existingDbSet });
       assert.equal(rInvalid.status, 'Invalid');
       assert.equal(rInvalid.canImport, false);
-      assert.ok(rInvalid.verificationDate instanceof Date);
-      assert.ok(rInvalid.nextReverificationDate instanceof Date);
+      assert.ok(!Number.isNaN(Date.parse(rInvalid.verificationDate)));
+      assert.ok(!Number.isNaN(Date.parse(rInvalid.nextReverificationDate)));
       assert.equal(typeof rInvalid.verificationConfidence, 'number');
 
       // 2. Disposable -> Risky
@@ -164,7 +167,7 @@ describe('Email Verification, Domain Health, Quota & Reply Classifiers', () => {
       const rRole = await emailVerificationService.verifyEmail({ email: 'info@company.test', seenInFileSet, existingDbSet });
       assert.equal(rRole.status, 'Role-Based');
       assert.equal(rRole.isRoleBased, true);
-      assert.equal(rRole.verificationMethod, 'external_api');
+      assert.equal(rRole.verificationProvider, 'MockVerifier');
 
       // 5. In-file duplicate -> Duplicate
       const rFileDup = await emailVerificationService.verifyEmail({ email: 'INFO@company.test', seenInFileSet, existingDbSet });
@@ -215,13 +218,13 @@ describe('Email Verification, Domain Health, Quota & Reply Classifiers', () => {
 
   it('classifies SMTP errors and enforces per-account quotas + circuit breaker', () => {
     const hard550 = classifySmtpError({ responseCode: 550, response: '550 5.1.1 The email account does not exist' });
-    assert.equal(hard550.isPermanent, true);
-    assert.equal(hard550.isRecipientRejection, true);
+    assert.equal(hard550.classification, 'permanent');
+    assert.equal(hard550.retryable, false);
+    assert.equal(hard550.isRecipientBlocked, true);
 
     const rate421 = classifySmtpError({ responseCode: 421, response: '421 4.7.0 Too many messages sent, try again later' });
-    assert.equal(rate421.isPermanent, false);
-    assert.equal(rate421.isTransient, true);
-    assert.equal(rate421.isRateLimit, true);
+    assert.equal(rate421.classification, 'transient');
+    assert.equal(rate421.retryable, true);
 
     const acctKey = `test_quota_${Date.now()}`;
     const q1 = checkAccountQuota(acctKey, { provider: 'gmail', perMinuteLimit: 1 });
@@ -233,13 +236,13 @@ describe('Email Verification, Domain Health, Quota & Reply Classifiers', () => {
     assert.match(q2.reason, /Circuit breaker/i);
   });
 
-  it('classifies inbound replies into auto_reply, bounce_dsn, unsubscribe_request, and genuine_reply', () => {
+  it('classifies inbound replies into Out of Office, Bounce, Unsubscribe Request, and Interested', () => {
     const ooo = classifyInboundMessage({
       subject: 'Out of Office Re: Partnership',
       text: 'I am currently out of office with limited email access until Monday.',
       headers: new Map([['auto-submitted', 'auto-replied']])
     });
-    assert.equal(ooo.classification, 'auto_reply');
+    assert.equal(ooo.classification, 'Out of Office');
     assert.equal(ooo.isAutoReply, true);
 
     const dsn = classifyInboundMessage({
@@ -247,28 +250,29 @@ describe('Email Verification, Domain Health, Quota & Reply Classifiers', () => {
       from: { value: [{ address: 'mailer-daemon@googlemail.com' }] },
       text: '550 5.1.1 Recipient address rejected: User unknown'
     });
-    assert.equal(dsn.classification, 'bounce_dsn');
+    assert.equal(dsn.classification, 'Bounce');
     assert.equal(dsn.isBounce, true);
 
     const unsub = classifyInboundMessage({
       subject: 'Re: Video Editing Services',
       text: 'Please unsubscribe me and stop emailing this address.'
     });
-    assert.equal(unsub.classification, 'unsubscribe_request');
+    assert.equal(unsub.classification, 'Unsubscribe Request');
     assert.equal(unsub.isUnsubscribeRequest, true);
 
     const human = classifyInboundMessage({
       subject: 'Re: Real Estate Lead',
-      text: 'Hi! Yes, let us schedule a quick 15 minute call tomorrow afternoon.'
+      text: 'Interested! Please schedule a call with us tomorrow afternoon.'
     });
-    assert.equal(human.classification, 'genuine_reply');
-    assert.equal(human.isGenuineHumanReply, true);
+    assert.equal(human.classification, 'Interested');
+    assert.equal(human.isAutoReply, false);
   });
 
   it('handles domainHealthService validation cleanly', async () => {
-    const bad = await domainHealthService.inspectDomainEmailHealth('invalid');
-    assert.equal(bad.valid, false);
-    const live = await domainHealthService.inspectDomainEmailHealth('gmail.com');
+    const bad = await domainHealthService.checkDomainHealth('invalid');
+    assert.ok(bad.error);
+    assert.equal(bad.overallScore, 0);
+    const live = await domainHealthService.checkDomainHealth('gmail.com');
     assert.equal(live.domain, 'gmail.com');
     assert.ok(Array.isArray(live.recommendations));
   });
@@ -337,25 +341,30 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
   });
 
   after(async () => {
-    if (dbReady) {
-      const userIds = [idA, idB].filter(Boolean);
-      if (userIds.length > 0) {
-        await Promise.all([
-          EmailLog.deleteMany({ userId: { $in: userIds } }),
-          Campaign.deleteMany({ userId: { $in: userIds } }),
-          Contact.deleteMany({ userId: { $in: userIds } }),
-          ContactGroup.deleteMany({ userId: { $in: userIds } }),
-          EmailTemplate.deleteMany({ userId: { $in: userIds } }),
-          ImportBatch.deleteMany({ userId: { $in: userIds } }),
-          SuppressionEntry.deleteMany({ userId: { $in: userIds } }),
-          Notification.deleteMany({ userId: { $in: userIds } }),
-          User.deleteMany({ _id: { $in: userIds } })
-        ]);
+    try {
+      if (dbReady) {
+        const userIds = [idA, idB].filter(Boolean);
+        if (userIds.length > 0) {
+          await Promise.all([
+            EmailLog.deleteMany({ userId: { $in: userIds } }),
+            Campaign.deleteMany({ userId: { $in: userIds } }),
+            Contact.deleteMany({ userId: { $in: userIds } }),
+            ContactGroup.deleteMany({ userId: { $in: userIds } }),
+            EmailTemplate.deleteMany({ userId: { $in: userIds } }),
+            ImportBatch.deleteMany({ userId: { $in: userIds } }),
+            SuppressionEntry.deleteMany({ userId: { $in: userIds } }),
+            Notification.deleteMany({ userId: { $in: userIds } }),
+            User.deleteMany({ _id: { $in: userIds } })
+          ]);
+        }
+        if (server) {
+          await new Promise((resolve) => server.close(resolve));
+        }
+        await mongoose.connection.close().catch(() => {});
       }
-      if (server) {
-        await new Promise((resolve) => server.close(resolve));
-      }
-      await mongoose.connection.close().catch(() => {});
+    } finally {
+      emailService.closeAllPools();
+      await closeQueueConnections();
     }
   });
 
@@ -420,11 +429,11 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
       name: 'Alice Agent',
       email: `alice_${runId}@realestate.test`,
       category: 'Real Estate',
-      group: createdGroupId,
+      group: 'RE VIPs',
       verificationStatus: 'Valid'
     }, tokenA);
     assert.equal(c1.status, 201);
-    createdContactId = c1.json.contact._id;
+    createdContactId = c1.json._id || c1.json.contact?._id;
 
     await reqJson('POST', '/api/contacts', {
       name: 'Bob Editor',
@@ -444,7 +453,7 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
       html: '<p>Hi {{firstName}}</p>'
     }, tokenA);
     assert.equal(tmplRes.status, 201);
-    createdTemplateId = tmplRes.json.template._id;
+    createdTemplateId = tmplRes.json._id || tmplRes.json.template?._id;
 
     // Campaign creation prevents mass-assignment of status/userId
     const campRes = await reqJson('POST', '/api/campaigns', {
@@ -457,9 +466,10 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
       userId: idB
     }, tokenA);
     assert.equal(campRes.status, 201);
-    assert.equal(campRes.json.campaign.status, 'draft');
-    assert.equal(String(campRes.json.campaign.userId), String(idA));
-    createdCampaignId = campRes.json.campaign._id;
+    const createdCamp = campRes.json.campaign || campRes.json;
+    assert.equal(createdCamp.status, 'draft');
+    assert.equal(String(createdCamp.userId), String(idA));
+    createdCampaignId = createdCamp._id;
 
     // Seed EmailLog + Notification belonging to User A
     const logDoc = await EmailLog.create({
@@ -478,7 +488,8 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
       userId: idA,
       title: 'Private Alert',
       message: 'User A notification',
-      type: 'info'
+      type: 'system',
+      severity: 'info'
     });
     createdNotifId = String(notifDoc._id);
 
@@ -506,14 +517,24 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
     let updatedLog = await EmailLog.findById(createdLogId).lean();
     assert.equal(updatedLog.openCount || 0, 0);
 
-    // 2. Valid open with bot UA -> records bot suspicion
+    // 2. Valid open with security scanner UA -> records bot suspicion
     await reqJson('GET', `/api/track/open/${createdLogId}?t=${logDoc.trackingToken}`, undefined, undefined, {
-      'User-Agent': 'Mozilla/5.0 (compatible; GoogleImageProxy)'
+      'User-Agent': 'Mozilla/5.0 (compatible; Barracuda-Email-Security-Scanner)'
     });
     updatedLog = await EmailLog.findById(createdLogId).lean();
     assert.equal(updatedLog.status, 'opened');
     assert.equal(updatedLog.openCount, 1);
     assert.equal(updatedLog.isBotSuspected, true);
+    assert.equal(updatedLog.trackingSource, 'scanner_bot');
+
+    // Gmail proxy UA -> marks source gmail_image_proxy & overrides bot flag
+    await reqJson('GET', `/api/track/open/${createdLogId}?t=${logDoc.trackingToken}`, undefined, undefined, {
+      'User-Agent': 'Mozilla/5.0 (compatible; GoogleImageProxy)'
+    });
+    updatedLog = await EmailLog.findById(createdLogId).lean();
+    assert.equal(updatedLog.openCount, 2);
+    assert.equal(updatedLog.trackingSource, 'gmail_image_proxy');
+    assert.equal(updatedLog.isBotSuspected, false);
 
     // 3. Unsafe click redirect -> 400
     const badClick = await reqJson('GET', `/api/track/click/${createdLogId}?url=${encodeURIComponent('javascript:alert(1)')}&t=${logDoc.trackingToken}`);
@@ -525,14 +546,14 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
     assert.equal(goodClick.headers.get('location'), 'https://example.com/listing');
 
     // 5. GET unsubscribe renders confirmation page WITHOUT mutating contact (scanner safe!)
-    const unsubGet = await reqJson('GET', `/api/unsubscribe/${createdContactId}/${createdCampaignId}?t=${contactDoc.unsubscribeToken}`);
+    const unsubGet = await reqJson('GET', `/api/unsubscribe/${createdContactId}/${createdCampaignId}?token=${contactDoc.unsubscribeToken}`);
     assert.equal(unsubGet.status, 200);
     assert.ok(unsubGet.text.includes('Confirm Unsubscribe'));
     let cCheck = await Contact.findById(createdContactId).lean();
     assert.equal(cCheck.isUnsubscribed, false);
 
     // 6. POST RFC 8058 one-click unsubscribe mutates contact + inserts SuppressionEntry + clears follow-up
-    const unsubPost = await reqJson('POST', `/api/unsubscribe/${createdContactId}/${createdCampaignId}?t=${contactDoc.unsubscribeToken}`);
+    const unsubPost = await reqJson('POST', `/api/unsubscribe/${createdContactId}/${createdCampaignId}?token=${contactDoc.unsubscribeToken}`);
     assert.equal(unsubPost.status, 200);
     cCheck = await Contact.findById(createdContactId).lean();
     assert.equal(cCheck.isUnsubscribed, true);

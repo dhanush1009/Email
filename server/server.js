@@ -20,7 +20,7 @@ import verificationRoutes from './routes/verificationRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
 import mongoose from 'mongoose';
 import { initScheduler, getSchedulerHealthStatus } from './jobs/cronScheduler.js';
-import { getQueueHealthStatus, getRedisClient } from './jobs/emailQueue.js';
+import { getQueueHealthStatus, getRedisClient, closeQueueConnections } from './jobs/emailQueue.js';
 import { emailService } from './services/emailService.js';
 import { seedInitialData } from './utils/seeder.js';
 
@@ -148,8 +148,7 @@ const gracefulShutdown = async (signal) => {
   console.log(`[MailFlow Server] Received ${signal}. Closing server connections gracefully...`);
   try {
     emailService.closeAllPools();
-    const redis = getRedisClient();
-    if (redis) await redis.quit().catch(() => {});
+    await closeQueueConnections();
     if (httpServer) {
       await new Promise((resolve) => httpServer.close(resolve));
     }
