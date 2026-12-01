@@ -354,9 +354,16 @@ export const excelExtractorService = {
     let skippedCount = 0;
 
     for (const c of contacts) {
-      // STRICT REQUIREMENT: Only verified deliverable Valid emails are imported.
-      // Invalid emails must be rejected.
-      if (!c.email || c.isValid === false || c.status === 'Invalid' || !isValidEmailFormat(c.email)) {
+      // STRICT REQUIREMENT: Never import Invalid or in-file duplicate emails.
+      // Allow Valid emails or explicitly user-selected deliverable/unconfirmed contacts.
+      if (
+        !c.email ||
+        c.status === 'Invalid' ||
+        c.isDuplicateInFile ||
+        c.status === 'Duplicate' ||
+        (!c.isValid && !c.selected) ||
+        !isValidEmailFormat(c.email)
+      ) {
         skippedCount++;
         continue;
       }
@@ -388,11 +395,12 @@ export const excelExtractorService = {
       importedCount++;
     }
 
-    // Update or create group count if assigned
+    // Update or create group count accurately if assigned
     if (group && importedCount > 0) {
+      const exactGroupCount = await Contact.countDocuments({ userId, group });
       await ContactGroup.findOneAndUpdate(
         { userId, name: group },
-        { $inc: { contactCount: importedCount } },
+        { contactCount: exactGroupCount },
         { upsert: true }
       );
     }

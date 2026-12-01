@@ -173,14 +173,20 @@ const EmailVerificationPage = () => {
     });
   };
 
-  // Select All Valid
+  // Select All Valid and focus Valid tab
   const handleSelectAllValid = () => {
-    const next = new Set(selectedIds);
-    results.forEach((r) => {
-      if (r.status === 'Valid') next.add(r.id);
+    const validRows = results.filter((r) => r.status === 'Valid');
+    setStatusFilter('Valid');
+    if (validRows.length === 0) {
+      warning('No confirmed Valid emails found in this file.');
+      return;
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      validRows.forEach((r) => next.add(r.id));
+      return next;
     });
-    setSelectedIds(next);
-    info('Selected all verified Valid emails.');
+    info(`Selected all ${validRows.length} verified Valid emails.`);
   };
 
   // Remove Non-Valid Emails from results
@@ -269,7 +275,9 @@ const EmailVerificationPage = () => {
 
   // Confirm Import
   const handleConfirmImport = async () => {
-    const selectedContacts = results.filter((r) => selectedIds.has(r.id));
+    const selectedContacts = results
+      .filter((r) => selectedIds.has(r.id))
+      .map((r) => ({ ...r, selected: true }));
 
     if (selectedContacts.length === 0) {
       error('No eligible emails selected for import.');
@@ -344,19 +352,55 @@ const EmailVerificationPage = () => {
     if (!matchesSearch) return false;
 
     if (statusFilter === 'All') return true;
-    return r.status === statusFilter;
+    return String(r.status || '').toLowerCase() === statusFilter.toLowerCase();
   });
 
-  const summary = analysisResult?.summary || {
-    total: 0,
-    valid: 0,
-    invalid: 0,
-    risky: 0,
-    roleBased: 0,
-    catchAll: 0,
-    duplicate: 0,
-    unknown: 0
+  // Selectable rows within the currently filtered view
+  const selectableFilteredRows = filteredResults.filter(
+    (r) => r.status !== 'Invalid' && r.status !== 'Duplicate'
+  );
+  const isAllFilteredSelected =
+    selectableFilteredRows.length > 0 &&
+    selectableFilteredRows.every((r) => selectedIds.has(r.id));
+
+  const handleToggleSelectAllVisible = () => {
+    if (selectableFilteredRows.length === 0) {
+      warning('No selectable emails in the current filter view (Invalid & Duplicate emails cannot be imported).');
+      return;
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (isAllFilteredSelected) {
+        selectableFilteredRows.forEach((r) => next.delete(r.id));
+      } else {
+        selectableFilteredRows.forEach((r) => next.add(r.id));
+      }
+      return next;
+    });
   };
+
+  // Live summary computed directly from current results (stays accurate after removals)
+  const summary = results.length > 0 || analysisResult
+    ? {
+        total: results.length,
+        valid: results.filter((v) => v.status === 'Valid').length,
+        invalid: results.filter((v) => v.status === 'Invalid').length,
+        risky: results.filter((v) => v.status === 'Risky').length,
+        roleBased: results.filter((v) => v.status === 'Role-Based').length,
+        catchAll: results.filter((v) => v.status === 'Catch-All').length,
+        duplicate: results.filter((v) => v.status === 'Duplicate').length,
+        unknown: results.filter((v) => v.status === 'Unknown').length
+      }
+    : {
+        total: 0,
+        valid: 0,
+        invalid: 0,
+        risky: 0,
+        roleBased: 0,
+        catchAll: 0,
+        duplicate: 0,
+        unknown: 0
+      };
 
   // Helper for Status Badge Styling (Matches exact requirements: Green = Valid, Red = Invalid, Orange = Risky, Purple = Catch-All, Blue = Role-Based, Yellow = Duplicate, Gray = Unknown)
   const renderStatusBadge = (status) => {
@@ -754,54 +798,86 @@ const EmailVerificationPage = () => {
             </div>
           </div>
 
-          {/* 8 Multi-Level KPI Metric Cards */}
+          {/* 8 Multi-Level KPI Metric Cards (Click to Filter) */}
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
-            <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('All')}
+              className={`text-left bg-white p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'All' ? 'border-slate-900 ring-2 ring-slate-900/15' : 'border-slate-200 hover:border-slate-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Total</span>
               <div className="text-base font-extrabold text-slate-900 mt-0.5">{summary.total}</div>
-            </div>
+            </button>
 
             {/* Valid (Green) */}
-            <div className="bg-emerald-50/40 p-3.5 rounded-xl border border-emerald-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Valid')}
+              className={`text-left bg-emerald-50/40 p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'Valid' ? 'border-emerald-600 ring-2 ring-emerald-500/20' : 'border-emerald-200 hover:border-emerald-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-emerald-700">Valid</span>
               <div className="text-base font-extrabold text-emerald-700 mt-0.5">{summary.valid}</div>
-            </div>
+            </button>
 
             {/* Invalid (Red) */}
-            <div className="bg-rose-50/40 p-3.5 rounded-xl border border-rose-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Invalid')}
+              className={`text-left bg-rose-50/40 p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'Invalid' ? 'border-rose-600 ring-2 ring-rose-500/20' : 'border-rose-200 hover:border-rose-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-rose-700">Invalid</span>
               <div className="text-base font-extrabold text-rose-700 mt-0.5">{summary.invalid}</div>
-            </div>
+            </button>
 
             {/* Risky (Orange) */}
-            <div className="bg-amber-50/40 p-3.5 rounded-xl border border-amber-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Risky')}
+              className={`text-left bg-amber-50/40 p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'Risky' ? 'border-amber-600 ring-2 ring-amber-500/20' : 'border-amber-200 hover:border-amber-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-amber-700">Risky</span>
               <div className="text-base font-extrabold text-amber-700 mt-0.5">{summary.risky}</div>
-            </div>
+            </button>
 
             {/* Catch-All (Purple) */}
-            <div className="bg-purple-50/40 p-3.5 rounded-xl border border-purple-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Catch-All')}
+              className={`text-left bg-purple-50/40 p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'Catch-All' ? 'border-purple-600 ring-2 ring-purple-500/20' : 'border-purple-200 hover:border-purple-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-purple-700">Catch-All</span>
               <div className="text-base font-extrabold text-purple-700 mt-0.5">{summary.catchAll}</div>
-            </div>
+            </button>
 
             {/* Role-Based (Blue) */}
-            <div className="bg-blue-50/40 p-3.5 rounded-xl border border-blue-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Role-Based')}
+              className={`text-left bg-blue-50/40 p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'Role-Based' ? 'border-blue-600 ring-2 ring-blue-500/20' : 'border-blue-200 hover:border-blue-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-blue-700">Role-Based</span>
               <div className="text-base font-extrabold text-blue-700 mt-0.5">{summary.roleBased}</div>
-            </div>
+            </button>
 
             {/* Duplicate (Yellow) */}
-            <div className="bg-yellow-50/40 p-3.5 rounded-xl border border-yellow-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Duplicate')}
+              className={`text-left bg-yellow-50/40 p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'Duplicate' ? 'border-yellow-600 ring-2 ring-yellow-500/20' : 'border-yellow-200 hover:border-yellow-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-yellow-800">Duplicate</span>
               <div className="text-base font-extrabold text-yellow-800 mt-0.5">{summary.duplicate}</div>
-            </div>
+            </button>
 
             {/* Unknown (Gray) */}
-            <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('Unknown')}
+              className={`text-left bg-slate-50 p-3.5 rounded-xl border shadow-xs transition-all ${statusFilter === 'Unknown' ? 'border-slate-700 ring-2 ring-slate-500/20' : 'border-slate-200 hover:border-slate-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-slate-500">Unknown</span>
               <div className="text-base font-extrabold text-slate-700 mt-0.5">{summary.unknown}</div>
-            </div>
+            </button>
           </div>
 
           {/* Contact Import Rules Controls Banner */}
@@ -964,23 +1040,50 @@ const EmailVerificationPage = () => {
 
                 {/* Status Tabs */}
                 <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs overflow-x-auto">
-                  {['All', 'Valid', 'Invalid', 'Risky', 'Catch-All', 'Role-Based', 'Unknown', 'Duplicate'].map((tab) => (
+                  {[
+                    { key: 'All', count: summary.total },
+                    { key: 'Valid', count: summary.valid },
+                    { key: 'Invalid', count: summary.invalid },
+                    { key: 'Risky', count: summary.risky },
+                    { key: 'Catch-All', count: summary.catchAll },
+                    { key: 'Role-Based', count: summary.roleBased },
+                    { key: 'Unknown', count: summary.unknown },
+                    { key: 'Duplicate', count: summary.duplicate }
+                  ].map((tab) => (
                     <button
-                      key={tab}
+                      key={tab.key}
                       type="button"
-                      onClick={() => setStatusFilter(tab)}
-                      className={`px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap transition-colors ${
-                        statusFilter === tab
+                      onClick={() => setStatusFilter(tab.key)}
+                      className={`px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap transition-colors flex items-center gap-1 ${
+                        statusFilter === tab.key
                           ? 'bg-brand-600 text-white shadow-xs'
                           : 'text-slate-600 hover:bg-slate-50'
                       }`}
                     >
-                      {tab}
+                      <span>{tab.key}</span>
+                      <span className={`text-[10px] font-mono ${statusFilter === tab.key ? 'text-white/80' : 'text-slate-400'}`}>
+                        ({tab.count})
+                      </span>
                     </button>
                   ))}
                 </div>
               </div>
             </div>
+
+            {summary.valid === 0 && summary.unknown > 0 && statusFilter === 'Valid' && (
+              <div className="mx-4 mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <strong>0 confirmed Valid rows:</strong> Your host/network blocked outbound SMTP port 25 probes or no external verification API key is set, so {summary.unknown} MX-verified email(s) are marked <strong>Unknown</strong>.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('Unknown')}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 shrink-0 text-[11px]"
+                >
+                  View Unknown ({summary.unknown})
+                </button>
+              </div>
+            )}
 
             {/* Table */}
             <div className="overflow-x-auto max-h-[460px] overflow-y-auto">
@@ -990,12 +1093,17 @@ const EmailVerificationPage = () => {
                     <th className="py-2.5 px-3 w-8">
                       <input
                         type="checkbox"
-                        checked={selectedIds.size > 0 && selectedIds.size === results.filter((r) => r.status === 'Valid').length}
-                        onChange={(e) => {
-                          if (e.target.checked) handleSelectAllValid();
-                          else setSelectedIds(new Set());
-                        }}
-                        className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                        disabled={selectableFilteredRows.length === 0}
+                        checked={isAllFilteredSelected}
+                        onChange={handleToggleSelectAllVisible}
+                        title={
+                          selectableFilteredRows.length === 0
+                            ? 'No selectable emails in current filter'
+                            : isAllFilteredSelected
+                            ? `Deselect all ${selectableFilteredRows.length} visible emails`
+                            : `Select all ${selectableFilteredRows.length} visible emails`
+                        }
+                        className="rounded border-slate-300 text-brand-600 focus:ring-brand-500 disabled:opacity-40 cursor-pointer"
                       />
                     </th>
                     <th className="py-2.5 px-2.5">#</th>

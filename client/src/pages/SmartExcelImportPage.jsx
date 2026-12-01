@@ -47,6 +47,7 @@ const SmartExcelImportPage = () => {
   // Extracted Data & Analysis
   const [analysisResult, setAnalysisResult] = useState(null);
   const [contacts, setContacts] = useState([]);
+  const [selectedIds, setSelectedIds] = useState(new Set());
   const [groups, setGroups] = useState([]);
   const [selectedGroup, setSelectedGroup] = useState('');
   const [newGroupName, setNewGroupName] = useState('');
@@ -54,7 +55,7 @@ const SmartExcelImportPage = () => {
 
   // Preview filtering & search
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterType, setFilterType] = useState('all'); // 'all' | 'valid' | 'duplicates' | 'issues'
+  const [filterType, setFilterType] = useState('all'); // 'all' | 'valid' | 'unknown' | 'duplicates' | 'issues'
 
   // Inline editing row
   const [editingRowId, setEditingRowId] = useState(null);
@@ -126,7 +127,18 @@ const SmartExcelImportPage = () => {
       const res = await smartImportService.analyzeUpload(formData);
       setUploadProgress(100);
       setAnalysisResult(res);
-      setContacts(res.contacts || []);
+      const extracted = res.contacts || [];
+      setContacts(extracted);
+
+      // Pre-select all confirmed Valid emails by default
+      const validSet = new Set();
+      extracted.forEach((c) => {
+        if ((c.status === 'Valid' || c.status === 'Role-Based') && !c.isDuplicateInFile) {
+          validSet.add(c.id);
+        }
+      });
+      setSelectedIds(validSet);
+
       success(`Analysis complete: ${res.summary?.totalRows || 0} rows analyzed with smart column detection.`);
     } catch (err) {
       error(err.response?.data?.message || 'Failed to extract data from spreadsheet.');
@@ -153,20 +165,29 @@ const SmartExcelImportPage = () => {
     setContacts((prev) =>
       prev.map((c) => {
         if (c.id === contactId) {
+          const updatedStatus = isValidEmail ? (c.isDuplicateInFile ? 'Duplicate' : 'Valid') : 'Invalid';
           return {
             ...c,
             name: editForm.name.trim(),
             email: editForm.email.trim(),
             company: editForm.company.trim(),
+            isValid: isValidEmail && !c.isDuplicateInFile,
             isValidEmail,
             hasMissingName: !editForm.name.trim(),
             hasMissingCompany: !editForm.company.trim(),
-            status: isValidEmail ? (c.isDuplicate ? 'duplicate' : 'valid') : 'invalid_email'
+            status: updatedStatus
           };
         }
         return c;
       })
     );
+    if (!isValidEmail) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(contactId);
+        return next;
+      });
+    }
     setEditingRowId(null);
   };
 
@@ -176,6 +197,46 @@ const SmartExcelImportPage = () => {
 
   const handleDeleteRow = (contactId) => {
     setContacts((prev) => prev.filter((c) => c.id !== contactId));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(contactId);
+      return next;
+    });
+  };
+
+  // Toggle selection for a single row
+  const handleToggleRow = (contact) => {
+    if (contact.status === 'Invalid') {
+      warning('Invalid emails cannot be selected for import.');
+      return;
+    }
+    if (contact.isDuplicateInFile || contact.status === 'Duplicate') {
+      warning('Duplicate emails in the same file cannot be imported twice.');
+      return;
+    }
+
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(contact.id)) next.delete(contact.id);
+      else next.add(contact.id);
+      return next;
+    });
+  };
+
+  // Select All Valid and show Valid tab
+  const handleSelectAllValid = () => {
+    const validContacts = contacts.filter((c) => (c.status === 'Valid' || c.status === 'Role-Based') && !c.isDuplicateInFile);
+    setFilterType('valid');
+    if (validContacts.length === 0) {
+      warning('No confirmed Valid emails found in this spreadsheet.');
+      return;
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      validContacts.forEach((c) => next.add(c.id));
+      return next;
+    });
+    info(`Selected all ${validContacts.length} valid email(s).`);
   };
 
   // Remove all non-valid emails with one click
@@ -187,6 +248,7 @@ const SmartExcelImportPage = () => {
       return;
     }
     setContacts(onlyValid);
+    setSelectedIds(new Set(onlyValid.filter((c) => !c.isDuplicateInFile).map((c) => c.id)));
     success(`Removed ${removedCount} non-valid email(s). Only verified deliverable emails remain.`);
   };
 
@@ -204,17 +266,43 @@ const SmartExcelImportPage = () => {
 
     // Filter type
     if (filterType === 'valid') return c.status === 'Valid' || c.status === 'Role-Based';
-    if (filterType === 'duplicates') return c.isDuplicate;
-    if (filterType === 'issues') return c.status === 'Invalid' || c.hasMissingName || c.hasMissingCompany;
+    if (filterType === 'unknown') return c.status === 'Unknown' || c.status === 'Catch-All' || c.status === 'Risky';
+    if (filterType === 'duplicates') return c.isDuplicate || c.status === 'Duplicate';
+    if (filterType === 'issues') return c.status === 'Invalid';
     return true;
   });
 
-  // Confirm Import (Only imports confirmed valid emails)
-  const handleConfirmImport = async () => {
-    const validContactsToImport = contacts.filter((c) => (c.status === 'Valid' || c.status === 'Role-Based') && !c.isDuplicateInFile && c.email);
+  const selectableFilteredContacts = filteredContacts.filter(
+    (c) => c.status !== 'Invalid' && !c.isDuplicateInFile && c.status !== 'Duplicate'
+  );
+  const isAllFilteredSelected =
+    selectableFilteredContacts.length > 0 &&
+    selectableFilteredContacts.every((c) => selectedIds.has(c.id));
 
-    if (validContactsToImport.length === 0) {
-      error('No verified valid contacts to import. Please remove non-valid emails or edit the rows.');
+  const handleToggleSelectAllVisible = () => {
+    if (selectableFilteredContacts.length === 0) {
+      warning('No selectable emails in the current filter view (Invalid & Duplicate emails are blocked).');
+      return;
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (isAllFilteredSelected) {
+        selectableFilteredContacts.forEach((c) => next.delete(c.id));
+      } else {
+        selectableFilteredContacts.forEach((c) => next.add(c.id));
+      }
+      return next;
+    });
+  };
+
+  // Confirm Import (Imports selected non-invalid contacts)
+  const handleConfirmImport = async () => {
+    const selectedContactsToImport = contacts
+      .filter((c) => selectedIds.has(c.id) && c.status !== 'Invalid' && !c.isDuplicateInFile && c.email)
+      .map((c) => ({ ...c, selected: true }));
+
+    if (selectedContactsToImport.length === 0) {
+      error('Please select at least one valid or deliverable contact using the checkboxes before importing.');
       return;
     }
 
@@ -223,7 +311,7 @@ const SmartExcelImportPage = () => {
     setImporting(true);
     try {
       const res = await smartImportService.confirmImport({
-        contacts: validContactsToImport,
+        contacts: selectedContactsToImport,
         group: targetGroup || activeCategory,
         category: activeCategory,
         filename: file?.name || 'Smart Excel Import'
@@ -244,6 +332,7 @@ const SmartExcelImportPage = () => {
     setFile(null);
     setAnalysisResult(null);
     setContacts([]);
+    setSelectedIds(new Set());
     setImportComplete(false);
     setFinalReport(null);
     setUploadProgress(0);
@@ -489,12 +578,16 @@ const SmartExcelImportPage = () => {
             )}
           </div>
 
-          {/* KPI Summary Metric Cards (Requirement 3: Total, New, Duplicate, Valid, Invalid, Category) */}
+          {/* KPI Summary Metric Cards (Click to Filter) */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setFilterType('all')}
+              className={`text-left bg-white p-4 rounded-xl border shadow-xs transition-all ${filterType === 'all' ? 'border-slate-800 ring-2 ring-slate-900/10' : 'border-slate-200 hover:border-slate-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-slate-400">Total Uploaded</span>
               <div className="text-lg font-extrabold text-slate-900 mt-0.5">{summary.totalRows}</div>
-            </div>
+            </button>
 
             <div className="bg-white p-4 rounded-xl border border-blue-200 shadow-xs bg-blue-50/20">
               <span className="text-[10px] uppercase font-bold tracking-wider text-blue-600">New Emails</span>
@@ -503,20 +596,32 @@ const SmartExcelImportPage = () => {
               </div>
             </div>
 
-            <div className="bg-white p-4 rounded-xl border border-emerald-200 shadow-xs bg-emerald-50/20">
+            <button
+              type="button"
+              onClick={() => setFilterType('valid')}
+              className={`text-left bg-white p-4 rounded-xl border shadow-xs bg-emerald-50/20 transition-all ${filterType === 'valid' ? 'border-emerald-600 ring-2 ring-emerald-500/20' : 'border-emerald-200 hover:border-emerald-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-emerald-600">Valid Mailboxes</span>
               <div className="text-lg font-extrabold text-emerald-700 mt-0.5">{summary.validEmails}</div>
-            </div>
+            </button>
 
-            <div className="bg-white p-4 rounded-xl border border-amber-200 shadow-xs bg-amber-50/20">
+            <button
+              type="button"
+              onClick={() => setFilterType('duplicates')}
+              className={`text-left bg-white p-4 rounded-xl border shadow-xs bg-amber-50/20 transition-all ${filterType === 'duplicates' ? 'border-amber-600 ring-2 ring-amber-500/20' : 'border-amber-200 hover:border-amber-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-amber-600">Duplicates</span>
               <div className="text-lg font-extrabold text-amber-700 mt-0.5">{summary.duplicateEmails}</div>
-            </div>
+            </button>
 
-            <div className="bg-white p-4 rounded-xl border border-rose-200 shadow-xs bg-rose-50/20">
+            <button
+              type="button"
+              onClick={() => setFilterType('issues')}
+              className={`text-left bg-white p-4 rounded-xl border shadow-xs bg-rose-50/20 transition-all ${filterType === 'issues' ? 'border-rose-600 ring-2 ring-rose-500/20' : 'border-rose-200 hover:border-rose-300'}`}
+            >
               <span className="text-[10px] uppercase font-bold tracking-wider text-rose-600">Invalid Emails</span>
               <div className="text-lg font-extrabold text-rose-700 mt-0.5">{summary.invalidEmails}</div>
-            </div>
+            </button>
 
             <div className="bg-white p-4 rounded-xl border border-purple-200 shadow-xs bg-purple-50/20">
               <span className="text-[10px] uppercase font-bold tracking-wider text-purple-600">Target Category</span>
@@ -526,9 +631,9 @@ const SmartExcelImportPage = () => {
             </div>
 
             <div className="bg-white p-4 rounded-xl border border-brand-200 shadow-xs bg-brand-50/20 col-span-2 sm:col-span-1">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-brand-600">To Import</span>
+              <span className="text-[10px] uppercase font-bold tracking-wider text-brand-600">Selected to Import</span>
               <div className="text-lg font-extrabold text-brand-700 mt-0.5">
-                {contacts.filter((c) => c.isValidEmail).length}
+                {selectedIds.size}
               </div>
             </div>
           </div>
@@ -599,7 +704,7 @@ const SmartExcelImportPage = () => {
                   Pre-Import Review Table (Showing Extracted Fields Only)
                 </span>
                 <span className="text-[11px] text-slate-400 font-mono">
-                  ({filteredContacts.length} of {contacts.length} rows)
+                  ({filteredContacts.length} of {contacts.length} rows • {selectedIds.size} selected)
                 </span>
               </div>
 
@@ -617,7 +722,7 @@ const SmartExcelImportPage = () => {
                 </div>
 
                 {/* Filter Pills */}
-                <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs">
+                <div className="flex flex-wrap items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 text-xs">
                   <button
                     type="button"
                     onClick={() => setFilterType('all')}
@@ -634,7 +739,16 @@ const SmartExcelImportPage = () => {
                       filterType === 'valid' ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-50'
                     }`}
                   >
-                    Valid Only ({contacts.filter((c) => c.status === 'Valid' || c.status === 'Role-Based').length})
+                    Valid ({contacts.filter((c) => c.status === 'Valid' || c.status === 'Role-Based').length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilterType('unknown')}
+                    className={`px-2.5 py-1 rounded-lg font-semibold transition-colors ${
+                      filterType === 'unknown' ? 'bg-slate-700 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    Unknown / Risky ({contacts.filter((c) => c.status === 'Unknown' || c.status === 'Catch-All' || c.status === 'Risky').length})
                   </button>
                   <button
                     type="button"
@@ -643,7 +757,7 @@ const SmartExcelImportPage = () => {
                       filterType === 'duplicates' ? 'bg-amber-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-50'
                     }`}
                   >
-                    Duplicates ({contacts.filter((c) => c.isDuplicate).length})
+                    Duplicates ({contacts.filter((c) => c.isDuplicate || c.status === 'Duplicate').length})
                   </button>
                   <button
                     type="button"
@@ -652,15 +766,26 @@ const SmartExcelImportPage = () => {
                       filterType === 'issues' ? 'bg-rose-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-50'
                     }`}
                   >
-                    Issues ({contacts.filter((c) => c.status === 'Invalid').length})
+                    Invalid ({contacts.filter((c) => c.status === 'Invalid').length})
                   </button>
                 </div>
+
+                {/* Select All Valid Shortcut */}
+                <button
+                  type="button"
+                  onClick={handleSelectAllValid}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-xs"
+                  title="Show and select all verified valid emails"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Select Valid ({contacts.filter((c) => (c.status === 'Valid' || c.status === 'Role-Based') && !c.isDuplicateInFile).length})</span>
+                </button>
 
                 {/* Remove Non-Valid Emails Action Button */}
                 <button
                   type="button"
                   onClick={handleRemoveInvalid}
-                  disabled={!contacts.some((c) => c.status === 'Invalid')}
+                  disabled={!contacts.some((c) => c.status !== 'Valid' && c.status !== 'Role-Based')}
                   className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
                   title="Remove all invalid or non-deliverable emails from the table"
                 >
@@ -670,11 +795,44 @@ const SmartExcelImportPage = () => {
               </div>
             </div>
 
+            {filterType === 'valid' &&
+              contacts.filter((c) => c.status === 'Valid' || c.status === 'Role-Based').length === 0 &&
+              contacts.filter((c) => c.status === 'Unknown' || c.status === 'Catch-All').length > 0 && (
+                <div className="mx-4 mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <strong>0 confirmed Valid rows:</strong> Your host/network blocked outbound SMTP port 25 probes or no external verification API key is set, so {contacts.filter((c) => c.status === 'Unknown' || c.status === 'Catch-All').length} MX-verified email(s) are under <strong>Unknown / Risky</strong>.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFilterType('unknown')}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 shrink-0 text-[11px]"
+                  >
+                    View & Select Unknown ({contacts.filter((c) => c.status === 'Unknown' || c.status === 'Catch-All' || c.status === 'Risky').length})
+                  </button>
+                </div>
+              )}
+
             {/* Table */}
             <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
               <table className="w-full text-left border-collapse">
                 <thead className="bg-slate-50/80 sticky top-0 z-10 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                   <tr>
+                    <th className="py-2.5 px-3 w-8">
+                      <input
+                        type="checkbox"
+                        disabled={selectableFilteredContacts.length === 0}
+                        checked={isAllFilteredSelected}
+                        onChange={handleToggleSelectAllVisible}
+                        title={
+                          selectableFilteredContacts.length === 0
+                            ? 'No selectable emails in current filter'
+                            : isAllFilteredSelected
+                            ? `Deselect all ${selectableFilteredContacts.length} visible emails`
+                            : `Select all ${selectableFilteredContacts.length} visible emails`
+                        }
+                        className="rounded border-slate-300 text-brand-600 focus:ring-brand-500 disabled:opacity-40 cursor-pointer"
+                      />
+                    </th>
                     <th className="py-2.5 px-3">#</th>
                     <th className="py-2.5 px-3">Contact Name</th>
                     <th className="py-2.5 px-3">Email Address</th>
@@ -686,21 +844,34 @@ const SmartExcelImportPage = () => {
                 <tbody className="divide-y divide-slate-100 text-xs">
                   {filteredContacts.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                      <td colSpan={7} className="py-8 text-center text-slate-400">
                         No contacts found matching the selected filter.
                       </td>
                     </tr>
                   ) : (
                     filteredContacts.map((contact, index) => {
                       const isEditing = editingRowId === contact.id;
+                      const isChecked = selectedIds.has(contact.id);
+                      const isSelectable = contact.status !== 'Invalid' && !contact.isDuplicateInFile && contact.status !== 'Duplicate';
 
                       return (
                         <tr
                           key={contact.id || index}
                           className={`hover:bg-slate-50/80 transition-colors ${
+                            isChecked ? 'bg-brand-50/30' : ''
+                          } ${
                             contact.status === 'Invalid' ? 'bg-rose-50/40' : contact.isDuplicateInFile ? 'bg-amber-50/30' : ''
                           }`}
                         >
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="checkbox"
+                              disabled={!isSelectable}
+                              checked={isChecked}
+                              onChange={() => handleToggleRow(contact)}
+                              className="rounded border-slate-300 text-brand-600 focus:ring-brand-500 disabled:opacity-30 cursor-pointer"
+                            />
+                          </td>
                           <td className="py-2.5 px-3 font-mono text-[11px] text-slate-400">
                             {index + 1}
                           </td>
@@ -872,7 +1043,7 @@ const SmartExcelImportPage = () => {
             {/* Bottom Footer Actions */}
             <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="text-xs text-slate-500">
-                Ready to import <span className="font-bold text-slate-800">{contacts.filter((c) => c.isValidEmail).length}</span> contacts with auto-formatted names and companies.
+                Selected <span className="font-bold text-brand-600">{selectedIds.size}</span> contacts ready to import with auto-formatted names and companies.
               </div>
 
               <div className="flex items-center gap-2">
@@ -886,12 +1057,12 @@ const SmartExcelImportPage = () => {
 
                 <button
                   type="button"
-                  disabled={importing}
+                  disabled={importing || selectedIds.size === 0}
                   onClick={handleConfirmImport}
                   className="px-5 py-2 rounded-xl bg-gradient-to-r from-brand-600 to-accent-600 text-white text-xs font-bold hover:from-brand-700 hover:to-accent-700 shadow-md shadow-brand-500/20 disabled:opacity-60 flex items-center gap-2 transition-all"
                 >
                   {importing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                  <span>{importing ? 'Importing Contacts...' : 'Confirm & Import Contacts'}</span>
+                  <span>{importing ? 'Importing Contacts...' : `Confirm & Import (${selectedIds.size})`}</span>
                 </button>
               </div>
             </div>
