@@ -11,7 +11,7 @@ const LoginPage = () => {
   const [formError, setFormError] = useState('');
 
   const { login } = useAuth();
-  const { success } = useNotification();
+  const { success, info } = useNotification();
   const navigate = useNavigate();
 
   const handleSubmit = async (e) => {
@@ -81,7 +81,7 @@ const LoginPage = () => {
               href="#forgot"
               onClick={(e) => {
                 e.preventDefault();
-                alert('For security, reset instructions are sent to verified domain administrators.');
+                info('Contact your domain administrator to reset your MailFlow password.');
               }}
               className="text-[11px] font-medium text-brand-600 hover:text-brand-700"
             >
@@ -119,15 +119,17 @@ const LoginPage = () => {
           )}
         </button>
 
-        {/* Demo Credentials Quick Button */}
-        <button
-          type="button"
-          onClick={handleDemoFill}
-          className="w-full py-2 px-3 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl flex items-center justify-center gap-1.5 transition-colors"
-        >
-          <KeyRound className="w-3.5 h-3.5 text-slate-500" />
-          <span>Quick Fill Demo Admin Credentials</span>
-        </button>
+        {/* Demo Credentials Quick Button (Dev Only) */}
+        {import.meta.env.DEV && (
+          <button
+            type="button"
+            onClick={handleDemoFill}
+            className="w-full py-2 px-3 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+            <span>Quick Fill Demo Admin Credentials</span>
+          </button>
+        )}
       </form>
 
       <div className="mt-6 text-center text-xs text-slate-500">

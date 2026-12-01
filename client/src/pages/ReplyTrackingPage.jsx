@@ -27,6 +27,7 @@ import { replyService } from '../services/replyService';
 import { campaignService } from '../services/campaignService';
 import { useNotification } from '../context/NotificationContext';
 import { formatDate, formatNumber, formatPercent } from '../utils/formatters';
+import { sanitizeHtml } from '../utils/sanitizeHtml';
 
 const ReplyTrackingPage = () => {
   const [stats, setStats] = useState(null);
@@ -35,6 +36,8 @@ const ReplyTrackingPage = () => {
   const [selectedCampaign, setSelectedCampaign] = useState('all');
   const [statusFilter, setStatusFilter] = useState('All');
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [totalRecipients, setTotalRecipients] = useState(0);
   const [loading, setLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
 
@@ -53,34 +56,37 @@ const ReplyTrackingPage = () => {
 
   const { success, error, info } = useNotification();
 
-  const loadData = async () => {
+  const loadData = async (targetPage = page) => {
     setLoading(true);
     try {
       const [statsRes, recRes, campRes] = await Promise.all([
         replyService.getStats(),
-        replyService.getRecipients({ status: statusFilter, search, campaignId: selectedCampaign }),
+        replyService.getRecipients({
+          status: statusFilter,
+          search,
+          campaignId: selectedCampaign,
+          page: targetPage,
+          limit: 25
+        }),
         campaignService.getCampaigns()
       ]);
       setStats(statsRes.stats);
       setRecipients(recRes.recipients || []);
+      setTotalRecipients(recRes.total || 0);
       setCampaigns(campRes.campaigns || []);
     } catch (err) {
-      console.error('Failed to load reply tracking data:', err);
+      error(err.response?.data?.message || 'Failed to load reply tracking data.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadData();
-  }, [statusFilter, selectedCampaign]);
-
-  useEffect(() => {
     const timer = setTimeout(() => {
-      loadData();
-    }, 300);
+      loadData(page);
+    }, search ? 250 : 0);
     return () => clearTimeout(timer);
-  }, [search]);
+  }, [statusFilter, selectedCampaign, search, page]);
 
   // Sync Mailbox
   const handleSyncMailbox = async () => {
@@ -123,8 +129,7 @@ const ReplyTrackingPage = () => {
       });
       success('Manual reply dispatched to recipient!');
       setManualReplyText('');
-      // Reload conversation
-      handleOpenConversation(selectedConversation.logId);
+      await handleOpenConversation(selectedConversation.logId);
       loadData();
     } catch (err) {
       error(err.response?.data?.message || 'Failed to dispatch reply.');
@@ -353,6 +358,11 @@ const ReplyTrackingPage = () => {
                         <span className={`px-2.5 py-0.5 rounded-full text-[10px] border ${rec.isBlocked ? 'bg-rose-100 text-rose-800 border-rose-300 font-bold' : getReplyStatusBadge(rec.replyStatus)}`}>
                           {rec.isBlocked ? 'Blocked (550)' : rec.replyStatus}
                         </span>
+                        {rec.replyClassification && rec.replyClassification !== 'none' && (
+                          <span className="ml-1 inline-flex items-center text-[10px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded capitalize">
+                            {rec.replyClassification.replace(/_/g, ' ')}
+                          </span>
+                        )}
                         {rec.blockedReason && (
                           <div className="text-[10px] text-rose-600 truncate max-w-[140px] mt-0.5" title={rec.blockedReason}>
                             ⚠️ {rec.blockedReason}
@@ -433,6 +443,32 @@ const ReplyTrackingPage = () => {
             </tbody>
           </table>
         </div>
+
+        {totalRecipients > 25 && (
+          <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+            <span>
+              Page {page} of {Math.ceil(totalRecipients / 25)} ({formatNumber(totalRecipients)} records)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 disabled:opacity-40"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={page * 25 >= totalRecipients}
+                onClick={() => setPage((p) => p + 1)}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Conversation Thread History Drawer / Modal */}
@@ -440,7 +476,11 @@ const ReplyTrackingPage = () => {
         isOpen={isConversationOpen}
         onClose={() => setIsConversationOpen(false)}
         title="Email Conversation Thread"
-        subtitle={`Complete communication history for ${selectedConversation?.recipient?.name} (${selectedConversation?.recipient?.email})`}
+        subtitle={
+          selectedConversation?.recipient?.email
+            ? `Complete communication history for ${selectedConversation.recipient.name || 'Recipient'} (${selectedConversation.recipient.email})`
+            : 'Loading conversation history...'
+        }
         maxWidth="max-w-3xl"
       >
         <div className="space-y-4">
@@ -484,7 +524,11 @@ const ReplyTrackingPage = () => {
                           </span>
                         ) : isOutbound ? (
                           <span className="text-brand-700">
-                            {msg.type === 'outbound_followup' ? 'Follow-up Email (Outbound)' : 'Initial Campaign (Outbound)'}
+                            {msg.type === 'outbound_followup'
+                              ? 'Follow-up Email (Outbound)'
+                              : msg.type === 'manual_reply'
+                              ? 'Direct Manual Reply (Outbound)'
+                              : 'Initial Campaign (Outbound)'}
                           </span>
                         ) : (
                           <span className="text-emerald-800 flex items-center gap-1">
@@ -505,7 +549,7 @@ const ReplyTrackingPage = () => {
 
                     <div
                       className="text-xs text-slate-700 leading-relaxed overflow-x-auto"
-                      dangerouslySetInnerHTML={{ __html: msg.body }}
+                      dangerouslySetInnerHTML={{ __html: sanitizeHtml(msg.body || '') }}
                     />
                   </div>
                 );

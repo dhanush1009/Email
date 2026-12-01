@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import StatCard from '../components/common/StatCard';
 import { analyticsService } from '../services/analyticsService';
-import { campaignService } from '../services/campaignService';
+import { useNotification } from '../context/NotificationContext';
 import { formatDate, formatNumber, formatPercent, getStatusBadgeClass } from '../utils/formatters';
 import {
   ResponsiveContainer,
@@ -46,16 +46,21 @@ const DashboardPage = () => {
   const [recentCampaigns, setRecentCampaigns] = useState([]);
   const [activityChartData, setActivityChartData] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const { error: toastError } = useNotification();
 
   const fetchDashboardData = async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const res = await analyticsService.getDashboardStats({ range: dateRange });
       setStats(res.stats);
       setRecentCampaigns(res.recentCampaigns || []);
       setActivityChartData(res.activityChart || []);
     } catch (err) {
-      console.error('Failed to load dashboard stats:', err);
+      const msg = err.response?.data?.message || 'Failed to load dashboard metrics.';
+      setLoadError(msg);
+      toastError(msg);
     } finally {
       setLoading(false);
     }
@@ -65,13 +70,16 @@ const DashboardPage = () => {
     fetchDashboardData();
   }, [dateRange]);
 
+  const openedCount = stats?.emailsOpened || 0;
+  const deliveredUnopened = Math.max(0, (stats?.emailsDelivered || 0) - openedCount);
+  const pendingCount = Math.max(0, (stats?.emailsSent || 0) - (stats?.emailsDelivered || 0) - (stats?.emailsFailed || 0));
   const pieData = stats
     ? [
-        { name: 'Delivered', value: stats.emailsDelivered || 0, color: '#10b981' },
-        { name: 'Opened', value: stats.emailsOpened || 0, color: '#4f46e5' },
-        { name: 'Pending / Queued', value: Math.max(0, (stats.emailsSent || 0) - (stats.emailsDelivered || 0) - (stats.emailsFailed || 0)), color: '#6366f1' },
+        { name: 'Opened', value: openedCount, color: '#4f46e5' },
+        { name: 'Delivered (Unopened)', value: deliveredUnopened, color: '#10b981' },
+        { name: 'Pending / Queued', value: pendingCount, color: '#6366f1' },
         { name: 'Failed / Bounced', value: stats.emailsFailed || 0, color: '#f43f5e' }
-      ].filter(d => d.value > 0)
+      ].filter((d) => d.value > 0)
     : [];
 
   return (
@@ -362,7 +370,7 @@ const DashboardPage = () => {
 
           <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
             <span>Recipient Deliverability:</span>
-            <span className="font-semibold text-slate-900">{formatPercent(stats?.deliveryRate || 99.4)}</span>
+            <span className="font-semibold text-slate-900">{formatPercent(stats?.deliveryRate ?? 0)}</span>
           </div>
         </div>
       </div>

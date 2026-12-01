@@ -11,7 +11,8 @@ import {
   createGroup,
   deleteGroup,
   assignContactsToGroup,
-  getCategoryStats
+  getCategoryStats,
+  getImportHistory
 } from '../controllers/contactController.js';
 import { authenticateJWT } from '../middleware/auth.js';
 import { uploadFile } from '../middleware/upload.js';
@@ -31,6 +32,7 @@ router.delete('/groups/:id', deleteGroup);
 router.post('/assign-group', assignContactsToGroup);
 
 router.get('/categories/stats', getCategoryStats);
+router.get('/import-history', getImportHistory);
 
 router.get('/:id', getContact);
 router.put('/:id', updateContact);

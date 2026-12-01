@@ -41,12 +41,20 @@ const TemplatesPage = () => {
     setLoading(true);
     try {
       const res = await templateService.getTemplates();
-      // Combine API templates with prebuilts
+      // Combine API templates with prebuilts (deduplicated by _id, id, or normalized name)
       const apiTemplates = res.templates || [];
-      const combined = [...PREBUILT_TEMPLATES, ...apiTemplates.filter(at => !PREBUILT_TEMPLATES.some(pt => pt.id === at.id))];
+      const seenKeys = new Set();
+      const combined = [];
+      for (const tmpl of [...apiTemplates, ...PREBUILT_TEMPLATES]) {
+        const key = String(tmpl._id || tmpl.id || tmpl.name || '').toLowerCase();
+        if (key && !seenKeys.has(key)) {
+          seenKeys.add(key);
+          combined.push(tmpl);
+        }
+      }
       setTemplates(combined);
     } catch (err) {
-      console.error('Failed to load templates from server, displaying prebuilt library:', err);
+      error(err.response?.data?.message || 'Could not reach template library; showing built-in defaults.');
       setTemplates(PREBUILT_TEMPLATES);
     } finally {
       setLoading(false);
@@ -59,6 +67,7 @@ const TemplatesPage = () => {
 
   const categories = [
     'All',
+    'General',
     'Video Editing Pitch',
     'Welcome Emails',
     'Internship Invitations',
@@ -70,12 +79,12 @@ const TemplatesPage = () => {
   ];
 
   const filteredTemplates = templates.filter((t) => {
-    const matchesCategory = selectedCategory === 'All' || t.category === selectedCategory;
+    const matchesCategory = selectedCategory === 'All' || (t.category || 'General') === selectedCategory;
     const matchesSearch =
       !search ||
-      t.name.toLowerCase().includes(search.toLowerCase()) ||
-      t.subject.toLowerCase().includes(search.toLowerCase()) ||
-      t.description?.toLowerCase().includes(search.toLowerCase());
+      (t.name || '').toLowerCase().includes(search.toLowerCase()) ||
+      (t.subject || '').toLowerCase().includes(search.toLowerCase()) ||
+      (t.description || '').toLowerCase().includes(search.toLowerCase());
     return matchesCategory && matchesSearch;
   });
 
@@ -149,7 +158,7 @@ const TemplatesPage = () => {
       success('Template deleted.');
       loadTemplates();
     } catch (err) {
-      error('Cannot delete default system templates.');
+      error(err.response?.data?.message || 'Failed to delete template.');
     }
   };
 

@@ -1,47 +1,55 @@
 import { notificationService } from '../services/notificationService.js';
-import User from '../models/User.js';
+import { createSseTicket } from '../routes/notificationRoutes.js';
+import { clampPagination, isValidObjectId } from '../utils/validators.js';
+import { safeErrorMessage } from '../utils/crypto.js';
 
-// Resolve fallback user for unauthenticated requests during development/demo
-const resolveUserId = async (req) => {
-  if (req.user?._id) return req.user._id;
-  const user = await User.findOne().sort({ createdAt: 1 });
-  return user?._id || 'anonymous';
+export const issueSseTicket = async (req, res) => {
+  try {
+    const ticket = createSseTicket(req.user._id);
+    return res.json({ ticket, expiresInSeconds: 60 });
+  } catch (err) {
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to create notification stream ticket.') });
+  }
 };
 
 export const getNotifications = async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const limit = parseInt(req.query.limit, 10) || 30;
-    const [notifications, unreadCount] = await Promise.all([
-      notificationService.getNotifications(userId, limit),
-      notificationService.getUnreadCount(userId)
+    const userId = req.user._id;
+    const { page, limit, skip } = clampPagination(req.query.page || 1, req.query.limit || 30, 100);
+    const [notifications, unreadCount, total] = await Promise.all([
+      notificationService.getNotifications(userId, limit, skip),
+      notificationService.getUnreadCount(userId),
+      notificationService.getTotalCount(userId)
     ]);
 
     return res.json({
       notifications,
-      unreadCount
+      unreadCount,
+      total,
+      page,
+      limit
     });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch notifications.') });
   }
 };
 
 export const getUnreadCount = async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const unreadCount = await notificationService.getUnreadCount(userId);
+    const unreadCount = await notificationService.getUnreadCount(req.user._id);
     return res.json({ unreadCount });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch unread count.') });
   }
 };
 
 export const streamNotifications = async (req, res) => {
-  const userId = await resolveUserId(req);
+  const userId = req.user._id;
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   notificationService.addSseClient(userId, res);
@@ -49,39 +57,48 @@ export const streamNotifications = async (req, res) => {
 
 export const markAsRead = async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
     const { id } = req.params;
-    const updated = await notificationService.markAsRead(id, userId);
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid notification ID.' });
+    }
+    const updated = await notificationService.markAsRead(id, req.user._id);
+    if (!updated) {
+      return res.status(404).json({ message: 'Notification not found.' });
+    }
     return res.json({ success: true, notification: updated });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to update notification.') });
   }
 };
 
 export const markAllAsRead = async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    await notificationService.markAllAsRead(userId);
+    await notificationService.markAllAsRead(req.user._id);
     return res.json({ success: true });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to mark notifications as read.') });
   }
 };
 
 export const deleteNotification = async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
     const { id } = req.params;
-    await notificationService.deleteNotification(id, userId);
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: 'Invalid notification ID.' });
+    }
+    const deleted = await notificationService.deleteNotification(id, req.user._id);
+    if (!deleted) {
+      return res.status(404).json({ message: 'Notification not found.' });
+    }
     return res.json({ success: true });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to delete notification.') });
   }
 };
 
 export const testBlockedNotification = async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = req.user._id;
     const {
       recipientEmail = 'sample-blocked-user@spamdomain.com',
       campaignName = 'Cold Outreach Pitch',
@@ -90,18 +107,19 @@ export const testBlockedNotification = async (req, res) => {
 
     const notification = await notificationService.notifyEmailBlocked({
       userId,
-      campaignName,
-      recipientEmail,
-      reason,
-      details: 'Test simulation of instant blocked email notification'
+      campaignName: String(campaignName).slice(0, 120),
+      recipientEmail: String(recipientEmail).slice(0, 254),
+      reason: String(reason).slice(0, 300),
+      details: 'Test simulation of instant blocked email notification',
+      sendAdminEmail: false // Avoid spamming real inbox during test simulation
     });
 
     return res.json({
       success: true,
-      message: 'Sudden blocked notification dispatched successfully.',
+      message: 'Blocked notification simulation dispatched successfully.',
       notification
     });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to simulate notification.') });
   }
 };

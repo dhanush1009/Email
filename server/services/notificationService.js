@@ -1,65 +1,86 @@
 import Notification from '../models/Notification.js';
 import User from '../models/User.js';
 import { emailService } from './emailService.js';
+import { escapeHtml } from '../utils/sanitizeHtml.js';
 
 // Map of userId string -> Set of SSE response streams
 const sseClients = new Map();
+const MAX_SSE_CLIENTS_PER_USER = 5;
 
 export const notificationService = {
   /**
-   * Register a new Server-Sent Events client for real-time push
+   * Register a new Server-Sent Events client for an authenticated user
    */
   addSseClient: (userId, res) => {
-    const key = String(userId || 'anonymous');
+    if (!userId) return;
+    const key = String(userId);
     if (!sseClients.has(key)) {
       sseClients.set(key, new Set());
     }
-    sseClients.get(key).add(res);
+    const set = sseClients.get(key);
+
+    // Cap concurrent open SSE tabs per user to avoid memory leaks
+    if (set.size >= MAX_SSE_CLIENTS_PER_USER) {
+      const oldest = set.values().next().value;
+      if (oldest) {
+        try {
+          oldest.end();
+        } catch {}
+        set.delete(oldest);
+      }
+    }
+
+    set.add(res);
 
     // Initial ping to establish stream
     res.write(`data: ${JSON.stringify({ type: 'connected', timestamp: new Date() })}\n\n`);
 
-    res.on('close', () => {
-      const set = sseClients.get(key);
-      if (set) {
-        set.delete(res);
-        if (set.size === 0) sseClients.delete(key);
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(heartbeat);
       }
-    });
+    }, 30000);
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      const clientSet = sseClients.get(key);
+      if (clientSet) {
+        clientSet.delete(res);
+        if (clientSet.size === 0) sseClients.delete(key);
+      }
+    };
+
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   },
 
   /**
-   * Broadcast an event to connected SSE browser sessions for a user
+   * Broadcast an event strictly to authenticated SSE connections for userId
    */
   broadcastToUser: (userId, data) => {
+    if (!userId) return;
     const payload = `data: ${JSON.stringify(data)}\n\n`;
-
-    // Send to specific user
     const key = String(userId);
-    if (sseClients.has(key)) {
-      for (const client of sseClients.get(key)) {
-        try {
-          client.write(payload);
-        } catch (err) {
-          console.warn('[SSE] Failed writing to client:', err.message);
-        }
+    const clientSet = sseClients.get(key);
+    if (!clientSet) return;
+
+    for (const client of Array.from(clientSet)) {
+      try {
+        client.write(payload);
+      } catch (err) {
+        console.warn('[SSE] Pruning dead client stream:', err.message);
+        clientSet.delete(client);
       }
     }
-
-    // Also send to anonymous / admin clients
-    if (sseClients.has('anonymous')) {
-      for (const client of sseClients.get('anonymous')) {
-        try {
-          client.write(payload);
-        } catch (err) {
-          // ignore
-        }
-      }
+    if (clientSet.size === 0) {
+      sseClients.delete(key);
     }
   },
 
   /**
-   * Create and suddenly dispatch an "Email Blocked" notification
+   * Record and push an "Email Blocked" notification
    */
   notifyEmailBlocked: async ({
     userId,
@@ -67,13 +88,15 @@ export const notificationService = {
     campaignName = 'Bulk Campaign',
     recipientEmail,
     reason = 'Mail server rejected message (SMTP 550 Blocked)',
-    details = ''
+    details = '',
+    sendAdminEmail = true
   }) => {
     try {
-      console.log(`[Notification Engine] 🚨 Email blocked alert for ${recipientEmail}: ${reason}`);
+      if (!userId) return null;
+      console.log(`[Notification Engine] Email blocked alert for ${recipientEmail}: ${reason}`);
 
-      const title = `🚨 Email Blocked: ${recipientEmail}`;
-      const message = `Delivery to ${recipientEmail} was blocked in "${campaignName}". Reason: ${reason}. Continuous delivery is active: remaining emails are sending smoothly.`;
+      const title = `Email Blocked: ${recipientEmail}`;
+      const message = `Delivery to ${recipientEmail} was blocked in "${campaignName}". Reason: ${reason}. Remaining emails continue sending.`;
 
       const notification = await Notification.create({
         userId,
@@ -94,7 +117,6 @@ export const notificationService = {
         }
       });
 
-      // 1. Instantly push via Server-Sent Events to active browser UI
       notificationService.broadcastToUser(userId, {
         type: 'email_blocked',
         notification: {
@@ -109,53 +131,49 @@ export const notificationService = {
         }
       });
 
-      // 2. Dispatch immediate email notification alert to account administrator / sender
-      try {
-        const user = await User.findById(userId);
-        const alertRecipient = user?.email || process.env.SMTP_USER;
-        
-        if (alertRecipient && alertRecipient !== recipientEmail) {
-          const alertSubject = `🚨 [MailFlow Alert] Recipient Blocked: ${recipientEmail}`;
-          const alertBody = `
+      if (sendAdminEmail) {
+        try {
+          const user = await User.findById(userId).select('+smtpSettings.pass +brevoApiKey');
+          const smtpSettings = user ? user.getDecryptedSmtpSettings() : {};
+          const alertRecipient = user?.email || process.env.SMTP_USER;
+
+          if (alertRecipient && alertRecipient !== recipientEmail && (smtpSettings.user || process.env.SMTP_USER)) {
+            const safeCampaign = escapeHtml(campaignName);
+            const safeEmail = escapeHtml(recipientEmail);
+            const safeReason = escapeHtml(reason);
+
+            const alertSubject = `[MailFlow Alert] Recipient Blocked: ${String(recipientEmail).replace(/[\r\n]+/g, ' ')}`;
+            const alertBody = `
 <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #fee2e2; border-radius: 12px; background: #fff;">
-  <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 16px;">
-    <span style="background: #ef4444; color: white; padding: 4px 8px; border-radius: 6px; font-weight: bold; font-size: 12px;">SECURITY ALERT</span>
-    <h2 style="margin: 0; color: #111827; font-size: 18px;">Email Delivery Block Detected</h2>
-  </div>
-
+  <h2 style="margin: 0 0 12px 0; color: #111827; font-size: 18px;">Email Delivery Block Detected</h2>
   <p style="color: #374151; font-size: 14px; line-height: 1.6;">
-    An email in campaign <strong>"${campaignName}"</strong> was blocked or rejected by the remote mail server.
+    An email in campaign <strong>"${safeCampaign}"</strong> was blocked or rejected by the remote mail server.
   </p>
-
   <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 14px; margin: 16px 0;">
-    <p style="margin: 0 0 6px 0; font-size: 13px; color: #991b1b;"><strong>Blocked Recipient:</strong> ${recipientEmail}</p>
-    <p style="margin: 0 0 6px 0; font-size: 13px; color: #991b1b;"><strong>Campaign:</strong> ${campaignName}</p>
-    <p style="margin: 0; font-size: 13px; color: #991b1b;"><strong>Block Reason:</strong> ${reason}</p>
+    <p style="margin: 0 0 6px 0; font-size: 13px; color: #991b1b;"><strong>Blocked Recipient:</strong> ${safeEmail}</p>
+    <p style="margin: 0 0 6px 0; font-size: 13px; color: #991b1b;"><strong>Campaign:</strong> ${safeCampaign}</p>
+    <p style="margin: 0; font-size: 13px; color: #991b1b;"><strong>Block Reason:</strong> ${safeReason}</p>
   </div>
-
-  <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 12px; margin-bottom: 16px;">
-    <p style="margin: 0; font-size: 13px; color: #166534; font-weight: 500;">
-      ✅ <strong>Continuous Delivery Active:</strong> This blocked address has been flagged and isolated. All remaining recipients in your campaign are continuing to send without interruption.
-    </p>
-  </div>
-
   <p style="color: #6b7280; font-size: 12px; margin-top: 20px; border-top: 1px solid #f3f4f6; padding-top: 12px;">
     Automated notification from MailFlow Email Automation Platform.
   </p>
-</div>
-`;
-          // Send alert asynchronously without waiting or blocking
-          emailService.sendEmail({
-            to: alertRecipient,
-            subject: alertSubject,
-            html: alertBody,
-            text: `MailFlow Alert: Delivery to ${recipientEmail} was blocked in campaign "${campaignName}". Reason: ${reason}. All other emails in the campaign are continuously sending without interruption.`
-          }).catch(mailErr => {
-            console.warn('[Notification Engine] Alert email could not be delivered to admin:', mailErr.message);
-          });
+</div>`;
+
+            emailService
+              .sendEmail({
+                to: alertRecipient,
+                subject: alertSubject,
+                html: alertBody,
+                text: `MailFlow Alert: Delivery to ${recipientEmail} was blocked in "${campaignName}". Reason: ${reason}.`,
+                smtpSettings
+              })
+              .catch((mailErr) => {
+                console.warn('[Notification Engine] Alert email failed:', mailErr.message);
+              });
+          }
+        } catch (adminMailErr) {
+          console.warn('[Notification Engine] Admin lookup warning:', adminMailErr.message);
         }
-      } catch (adminMailErr) {
-        console.warn('[Notification Engine] Admin lookup error for alert email:', adminMailErr.message);
       }
 
       return notification;
@@ -165,26 +183,24 @@ export const notificationService = {
     }
   },
 
-  /**
-   * Retrieve list of notifications
-   */
-  getNotifications: async (userId, limit = 30) => {
+  getNotifications: async (userId, limit = 30, skip = 0) => {
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 30), 100);
+    const safeSkip = Math.max(0, Number(skip) || 0);
     return Notification.find({ userId })
       .sort({ createdAt: -1 })
-      .limit(limit)
+      .skip(safeSkip)
+      .limit(safeLimit)
       .lean();
   },
 
-  /**
-   * Count unread notifications
-   */
+  getTotalCount: async (userId) => {
+    return Notification.countDocuments({ userId });
+  },
+
   getUnreadCount: async (userId) => {
     return Notification.countDocuments({ userId, isRead: false });
   },
 
-  /**
-   * Mark a notification as read
-   */
   markAsRead: async (notificationId, userId) => {
     return Notification.findOneAndUpdate(
       { _id: notificationId, userId },
@@ -193,16 +209,10 @@ export const notificationService = {
     );
   },
 
-  /**
-   * Mark all notifications as read
-   */
   markAllAsRead: async (userId) => {
     return Notification.updateMany({ userId, isRead: false }, { isRead: true });
   },
 
-  /**
-   * Delete a notification
-   */
   deleteNotification: async (notificationId, userId) => {
     return Notification.findOneAndDelete({ _id: notificationId, userId });
   }

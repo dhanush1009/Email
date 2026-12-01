@@ -39,22 +39,18 @@ const CampaignsPage = () => {
       });
       setCampaigns(res.campaigns || []);
     } catch (err) {
-      console.error('Failed to load campaigns:', err);
+      error(err.response?.data?.message || 'Failed to load campaigns.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadCampaigns();
-  }, [statusFilter]);
-
-  useEffect(() => {
     const timer = setTimeout(() => {
       loadCampaigns();
-    }, 300);
+    }, search ? 300 : 0);
     return () => clearTimeout(timer);
-  }, [search]);
+  }, [statusFilter, search]);
 
   const handleDelete = async (id) => {
     if (!window.confirm('Are you sure you want to delete this campaign?')) return;
@@ -158,8 +154,8 @@ const CampaignsPage = () => {
                   const delRate = camp.totalRecipients
                     ? ((camp.deliveredCount || 0) / camp.totalRecipients) * 100
                     : 0;
-                  const openRate = camp.totalRecipients
-                    ? ((camp.openedCount || 0) / camp.totalRecipients) * 100
+                  const openRate = camp.deliveredCount
+                    ? ((camp.openedCount || 0) / camp.deliveredCount) * 100
                     : 0;
 
                   return (
@@ -217,6 +213,16 @@ const CampaignsPage = () => {
                           >
                             <BarChart3 className="w-4 h-4" />
                           </Link>
+
+                          {(camp.status === 'sending' || camp.status === 'processing' || camp.status === 'paused') && (
+                            <button
+                              onClick={() => handlePauseResume(camp)}
+                              className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 transition-colors"
+                              title={camp.status === 'paused' ? 'Resume Campaign' : 'Pause Campaign'}
+                            >
+                              {camp.status === 'paused' ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                            </button>
+                          )}
 
                           {(camp.status === 'draft' || camp.status === 'scheduled') && (
                             <Link

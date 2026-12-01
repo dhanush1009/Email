@@ -175,7 +175,41 @@ const contactSchema = new mongoose.Schema(
     verificationProvider: {
       type: String,
       default: 'Local DNS/MX Engine'
-    }
+    },
+    verificationMethod: {
+      type: String,
+      default: 'dns_mx_smtp'
+    },
+    verificationDate: {
+      type: Date
+    },
+    verificationConfidence: {
+      type: Number,
+      default: 0
+    },
+    nextReverificationDate: {
+      type: Date
+    },
+    unsubscribeToken: {
+      type: String,
+      index: true
+    },
+    globalSuppressed: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    suppressionSource: {
+      type: String,
+      default: ''
+    },
+    activityHistory: [
+      {
+        action: { type: String, required: true },
+        details: { type: String, default: '' },
+        timestamp: { type: Date, default: Date.now }
+      }
+    ]
   },
   {
     timestamps: true
@@ -186,7 +220,8 @@ const contactSchema = new mongoose.Schema(
 contactSchema.index({ userId: 1, email: 1 }, { unique: true });
 contactSchema.index({ userId: 1, group: 1 });
 contactSchema.index({ userId: 1, category: 1 });
-contactSchema.index({ userId: 1, isUnsubscribed: 1, isBounced: 1 });
+contactSchema.index({ userId: 1, isUnsubscribed: 1, isBounced: 1, isBlocked: 1, verificationStatus: 1, group: 1 });
 contactSchema.index({ userId: 1, importBatchId: 1 });
+contactSchema.index({ userId: 1, createdAt: -1 });
 
 export default mongoose.model('Contact', contactSchema);

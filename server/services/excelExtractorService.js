@@ -3,13 +3,62 @@ import csvParser from 'csv-parser';
 import { Readable } from 'stream';
 import Contact from '../models/Contact.js';
 import ContactGroup from '../models/ContactGroup.js';
+import ImportBatch from '../models/ImportBatch.js';
 import { emailVerificationService } from './emailVerificationService.js';
+import { isValidEmail } from '../utils/validators.js';
+import { generateSecureToken } from '../utils/crypto.js';
 
-const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/;
+export const MAX_SPREADSHEET_ROWS = 5000;
 
 export const isValidEmailFormat = (email = '') => {
-  if (!email || typeof email !== 'string') return false;
-  return EMAIL_REGEX.test(email.trim());
+  return isValidEmail(email);
+};
+
+const parseSpreadsheetBuffer = async (buffer, filename = '') => {
+  if (!buffer || buffer.length === 0) {
+    throw new Error('Uploaded file is empty.');
+  }
+
+  let rawRows = [];
+  const ext = String(filename || '').toLowerCase();
+
+  try {
+    if (ext.endsWith('.xlsx') || ext.endsWith('.xls')) {
+      const workbook = XLSX.read(buffer, { type: 'buffer' });
+      const sheetName = workbook.SheetNames?.[0];
+      if (!sheetName) {
+        throw new Error('Spreadsheet contains no readable worksheets.');
+      }
+      rawRows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
+    } else if (ext.endsWith('.csv')) {
+      const rows = [];
+      const stream = Readable.from(buffer.toString('utf-8'));
+      await new Promise((resolve, reject) => {
+        stream
+          .pipe(csvParser())
+          .on('data', (data) => {
+            if (rows.length < MAX_SPREADSHEET_ROWS + 1) {
+              rows.push(data);
+            }
+          })
+          .on('end', () => {
+            rawRows = rows;
+            resolve();
+          })
+          .on('error', reject);
+      });
+    } else {
+      throw new Error('Unsupported file type. Only .xlsx, .xls, and .csv are supported.');
+    }
+  } catch (err) {
+    throw new Error(`Unable to parse spreadsheet: ${err.message}`);
+  }
+
+  if (rawRows.length > MAX_SPREADSHEET_ROWS) {
+    throw new Error(`Spreadsheet exceeds maximum limit of ${MAX_SPREADSHEET_ROWS} rows per upload. Please split into smaller files.`);
+  }
+
+  return rawRows;
 };
 
 const normalizeKey = (key = '') => {
@@ -21,27 +70,7 @@ export const excelExtractorService = {
    * Fast raw contact extractor from Excel / CSV for verification pipeline
    */
   extractRawContacts: async ({ buffer, filename }) => {
-    let rawRows = [];
-    const ext = filename.toLowerCase();
-
-    if (ext.endsWith('.xlsx') || ext.endsWith('.xls')) {
-      const workbook = XLSX.read(buffer, { type: 'buffer' });
-      const sheetName = workbook.SheetNames[0];
-      rawRows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
-    } else {
-      const rows = [];
-      const stream = Readable.from(buffer.toString('utf-8'));
-      await new Promise((resolve, reject) => {
-        stream
-          .pipe(csvParser())
-          .on('data', (data) => rows.push(data))
-          .on('end', () => {
-            rawRows = rows;
-            resolve();
-          })
-          .on('error', reject);
-      });
-    }
+    const rawRows = await parseSpreadsheetBuffer(buffer, filename);
 
     if (rawRows.length === 0) return { contacts: [], allHeaders: [], ignoredColumns: [] };
 
@@ -111,28 +140,7 @@ export const excelExtractorService = {
    * validate rows and duplicates, and return an actionable preview with summary.
    */
   analyzeFile: async ({ buffer, filename, userId, customMapping = null }) => {
-    let rawRows = [];
-    const ext = filename.toLowerCase();
-
-    // 1. Parse Excel or CSV
-    if (ext.endsWith('.xlsx') || ext.endsWith('.xls')) {
-      const workbook = XLSX.read(buffer, { type: 'buffer' });
-      const sheetName = workbook.SheetNames[0];
-      rawRows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
-    } else {
-      const rows = [];
-      const stream = Readable.from(buffer.toString('utf-8'));
-      await new Promise((resolve, reject) => {
-        stream
-          .pipe(csvParser())
-          .on('data', (data) => rows.push(data))
-          .on('end', () => {
-            rawRows = rows;
-            resolve();
-          })
-          .on('error', reject);
-      });
-    }
+    const rawRows = await parseSpreadsheetBuffer(buffer, filename);
 
     if (rawRows.length === 0) {
       return {
@@ -286,6 +294,19 @@ export const excelExtractorService = {
             ...item,
             status: verifyResult.status,
             verificationReason: verifyResult.reason || '',
+            verificationProvider: verifyResult.verificationProvider || 'DNS Engine',
+            verificationMethod: verifyResult.verificationMethod || 'dns_mx_smtp',
+            verificationDate: verifyResult.verificationDate,
+            verificationConfidence: verifyResult.verificationConfidence ?? 0,
+            nextReverificationDate: verifyResult.nextReverificationDate,
+            syntax: verifyResult.syntax || 'valid',
+            domain: verifyResult.domain || 'valid',
+            mx: verifyResult.mx || 'valid',
+            mailbox: verifyResult.mailbox || 'unverified',
+            mxHost: verifyResult.mxHost || '',
+            isDisposable: Boolean(verifyResult.isDisposable),
+            isRoleBased: Boolean(verifyResult.isRoleBased),
+            spamScore: Number(verifyResult.spamScore) || 0,
             isValid: isDeliverable,
             isValidEmail: !isInvalid,
             isDuplicate,
@@ -294,7 +315,7 @@ export const excelExtractorService = {
             duplicateReason: isDuplicateInFile
               ? 'Duplicate email address within uploaded file'
               : isDuplicateInDb
-              ? 'Contact already exists in your audience database'
+              ? 'Contact already exists in your audience database (cross-file duplicate)'
               : null,
             selected: isDeliverable && !isDuplicateInFile
           };
@@ -348,68 +369,133 @@ export const excelExtractorService = {
       throw new Error('No valid contacts to import.');
     }
 
-    const batchId = `import-${Date.now()}`;
-    const assignedCategory = category || group || 'General';
+    const batchId = `import-${Date.now()}-${generateSecureToken(4)}`;
+    const assignedCategory = String(category || group || 'General').trim();
+    const assignedGroup = String(group || assignedCategory).trim();
     let importedCount = 0;
     let skippedCount = 0;
+    let duplicateCount = 0;
+    let invalidCount = 0;
+    const skippedDetails = [];
+
+    const existingDb = await Contact.find({ userId }).select('email').lean();
+    const existingSet = new Set(existingDb.map((d) => d.email.toLowerCase().trim()));
+    const seenBatch = new Set();
 
     for (const c of contacts) {
-      // STRICT REQUIREMENT: Never import Invalid or in-file duplicate emails.
-      // Allow Valid emails or explicitly user-selected deliverable/unconfirmed contacts.
+      const cleanEmail = String(c.email || '').toLowerCase().trim();
+
       if (
-        !c.email ||
+        !cleanEmail ||
         c.status === 'Invalid' ||
-        c.isDuplicateInFile ||
-        c.status === 'Duplicate' ||
-        (!c.isValid && !c.selected) ||
-        !isValidEmailFormat(c.email)
+        !isValidEmailFormat(cleanEmail)
       ) {
+        invalidCount++;
         skippedCount++;
+        skippedDetails.push({ email: cleanEmail || '(empty)', reason: 'Invalid email format or verification status' });
         continue;
       }
 
-      const cleanEmail = c.email.toLowerCase().trim();
-
-      // Check duplicate against database
-      const existing = await Contact.findOne({ userId, email: cleanEmail });
-      if (existing) {
+      if (c.isDuplicateInFile || c.status === 'Duplicate' || seenBatch.has(cleanEmail) || existingSet.has(cleanEmail)) {
+        duplicateCount++;
         skippedCount++;
+        skippedDetails.push({ email: cleanEmail, reason: existingSet.has(cleanEmail) ? 'Already exists in database' : 'Duplicate in file' });
         continue;
       }
 
-      await Contact.create({
-        userId,
-        email: cleanEmail,
-        firstName: c.firstName || (c.name ? c.name.split(' ')[0] : ''),
-        lastName: c.lastName || (c.name ? c.name.split(' ').slice(1).join(' ') : ''),
-        company: c.company || '',
-        companyName: c.company || '',
-        group: group || assignedCategory,
-        category: assignedCategory,
-        verificationStatus: c.status || 'Valid',
-        verificationReason: c.verificationReason || 'Verified via Smart Excel Import',
-        importSourceFile: filename || 'Smart Excel Import',
-        importBatchId: batchId
-      });
+      if (!c.isValid && !c.selected) {
+        skippedCount++;
+        skippedDetails.push({ email: cleanEmail, reason: 'Unconfirmed contact not explicitly selected' });
+        continue;
+      }
 
-      importedCount++;
+      seenBatch.add(cleanEmail);
+      const now = new Date();
+
+      try {
+        await Contact.create({
+          userId,
+          email: cleanEmail,
+          firstName: c.firstName || (c.name ? String(c.name).trim().split(' ')[0] : ''),
+          lastName: c.lastName || (c.name ? String(c.name).trim().split(' ').slice(1).join(' ') : ''),
+          company: c.company || '',
+          companyName: c.company || '',
+          group: assignedGroup,
+          category: assignedCategory,
+          unsubscribeToken: generateSecureToken(24),
+          verificationStatus: c.status || 'Unknown',
+          verificationReason: c.verificationReason || 'Verified via Smart Excel Import',
+          verificationProvider: c.verificationProvider || 'DNS Engine',
+          verificationMethod: c.verificationMethod || 'dns_mx_smtp',
+          verificationDate: c.verificationDate ? new Date(c.verificationDate) : now,
+          verifiedAt: c.verificationDate ? new Date(c.verificationDate) : now,
+          verificationConfidence: Number(c.verificationConfidence) || 0,
+          nextReverificationDate: c.nextReverificationDate ? new Date(c.nextReverificationDate) : null,
+          syntaxStatus: c.syntax || 'valid',
+          domainStatus: c.domain || 'valid',
+          mxStatus: c.mx || 'valid',
+          mailboxStatus: c.mailbox || 'unverified',
+          mxRecordFound: c.mx === 'valid' || Boolean(c.mxHost),
+          mxHost: c.mxHost || '',
+          isDisposable: Boolean(c.isDisposable),
+          isRoleBased: Boolean(c.isRoleBased),
+          spamScore: Number(c.spamScore) || 0,
+          importSourceFile: filename || 'Smart Excel Import',
+          importBatchId: batchId,
+          activityHistory: [
+            {
+              action: 'smart_import',
+              details: `Imported from "${filename || 'Spreadsheet'}" under category "${assignedCategory}"`,
+              timestamp: now
+            }
+          ]
+        });
+
+        existingSet.add(cleanEmail);
+        importedCount++;
+      } catch (insertErr) {
+        if (insertErr.code === 11000) {
+          duplicateCount++;
+          skippedCount++;
+        } else {
+          skippedCount++;
+          skippedDetails.push({ email: cleanEmail, reason: insertErr.message });
+        }
+      }
     }
 
-    // Update or create group count accurately if assigned
-    if (group && importedCount > 0) {
-      const exactGroupCount = await Contact.countDocuments({ userId, group });
+    if (assignedGroup && importedCount > 0) {
+      const exactGroupCount = await Contact.countDocuments({ userId, group: assignedGroup });
       await ContactGroup.findOneAndUpdate(
-        { userId, name: group },
-        { contactCount: exactGroupCount },
+        { userId, name: assignedGroup },
+        { userId, name: assignedGroup, contactCount: exactGroupCount },
         { upsert: true }
       );
     }
 
+    await ImportBatch.create({
+      userId,
+      batchId,
+      source: 'smart-import',
+      filename: filename || 'Smart Excel Import',
+      category: assignedCategory,
+      group: assignedGroup,
+      totalRows: contacts.length,
+      importedCount,
+      duplicateCount,
+      invalidCount,
+      skippedCount,
+      status: importedCount > 0 ? (skippedCount > 0 ? 'partial' : 'completed') : 'failed'
+    }).catch(() => {});
+
     return {
       importedCount,
       skippedCount,
+      duplicateCount,
+      invalidCount,
+      skippedDetails: skippedDetails.slice(0, 50),
       batchId,
-      group,
+      group: assignedGroup,
       category: assignedCategory
     };
   }

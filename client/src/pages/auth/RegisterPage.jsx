@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 import { Mail, Lock, User, Building, ArrowRight, Loader2 } from 'lucide-react';
+import { isValidEmail } from '../../utils/validators';
 
 const RegisterPage = () => {
   const [name, setName] = useState('');
@@ -20,15 +21,25 @@ const RegisterPage = () => {
     e.preventDefault();
     setFormError('');
 
-    if (password.length < 6) {
-      setFormError('Password must be at least 6 characters.');
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim().toLowerCase();
+    if (trimmedName.length < 2) {
+      setFormError('Please enter your full name.');
+      return;
+    }
+    if (!isValidEmail(trimmedEmail)) {
+      setFormError('Please enter a valid email address.');
+      return;
+    }
+    if (password.length < 8) {
+      setFormError('Password must be at least 8 characters.');
       return;
     }
 
     setLoading(true);
 
     try {
-      await register(name, email, password, company);
+      await register(trimmedName, trimmedEmail, password, company.trim());
       success('Account registered successfully! Welcome to MailFlow.');
       navigate('/dashboard');
     } catch (err) {

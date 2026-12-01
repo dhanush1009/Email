@@ -4,7 +4,8 @@ import {
   confirmVerifiedImport,
   downloadVerificationReport,
   verifySingleEmail,
-  reverifyContact
+  reverifyContact,
+  checkDomainHealth
 } from '../controllers/verificationController.js';
 import { authenticateJWT } from '../middleware/auth.js';
 import { uploadFile } from '../middleware/upload.js';
@@ -28,5 +29,8 @@ router.post('/single', verifySingleEmail);
 
 // 5. Re-verify existing contact in database
 router.post('/reverify/:contactId', reverifyContact);
+
+// 6. Sender Domain SPF/DKIM/DMARC Health Check
+router.get('/domain-health', checkDomainHealth);
 
 export default router;

@@ -1,62 +1,64 @@
 import Contact from '../models/Contact.js';
 import ContactGroup from '../models/ContactGroup.js';
+import ImportBatch from '../models/ImportBatch.js';
 import * as XLSX from 'xlsx';
 import csvParser from 'csv-parser';
 import { Readable } from 'stream';
 import { emailVerificationService } from '../services/emailVerificationService.js';
-
-// Email validator regex
-const isValidEmail = (email) => {
-  return typeof email === 'string' && /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(email.trim());
-};
+import { MAX_SPREADSHEET_ROWS } from '../services/excelExtractorService.js';
+import { isValidEmail, isValidObjectId, escapeRegex, clampPagination } from '../utils/validators.js';
+import { generateSecureToken, safeErrorMessage } from '../utils/crypto.js';
 
 export const getContacts = async (req, res) => {
   try {
     const { search, group, category, verificationStatus, page = 1, limit = 100 } = req.query;
+    const { page: safePage, limit: safeLimit, skip } = clampPagination(page, limit, 200);
     const query = { userId: req.user._id };
 
     if (group && group !== 'All') {
-      query.group = { $regex: new RegExp(`^${group.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') };
+      query.group = { $regex: new RegExp(`^${escapeRegex(group)}$`, 'i') };
     }
 
     if (category && category !== 'All') {
-      query.category = { $regex: new RegExp(`^${category}$`, 'i') };
+      query.category = { $regex: new RegExp(`^${escapeRegex(category)}$`, 'i') };
     }
 
     if (verificationStatus && verificationStatus !== 'All') {
-      query.verificationStatus = verificationStatus;
+      query.verificationStatus = String(verificationStatus);
     }
 
     if (search) {
+      const safeSearch = escapeRegex(search);
       query.$or = [
-        { email: { $regex: search, $options: 'i' } },
-        { firstName: { $regex: search, $options: 'i' } },
-        { lastName: { $regex: search, $options: 'i' } },
-        { company: { $regex: search, $options: 'i' } },
-        { companyName: { $regex: search, $options: 'i' } }
+        { email: { $regex: safeSearch, $options: 'i' } },
+        { firstName: { $regex: safeSearch, $options: 'i' } },
+        { lastName: { $regex: safeSearch, $options: 'i' } },
+        { company: { $regex: safeSearch, $options: 'i' } },
+        { companyName: { $regex: safeSearch, $options: 'i' } }
       ];
     }
 
-    const contacts = await Contact.find(query)
-      .sort({ createdAt: -1 })
-      .skip((Number(page) - 1) * Number(limit))
-      .limit(Number(limit));
+    const [contacts, total] = await Promise.all([
+      Contact.find(query).sort({ createdAt: -1 }).skip(skip).limit(safeLimit),
+      Contact.countDocuments(query)
+    ]);
 
-    const total = await Contact.countDocuments(query);
-
-    return res.json({ contacts, total });
+    return res.json({ contacts, total, page: safePage, limit: safeLimit });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch contacts.') });
   }
 };
 
 export const getContact = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid contact ID.' });
+    }
     const contact = await Contact.findOne({ _id: req.params.id, userId: req.user._id });
     if (!contact) return res.status(404).json({ message: 'Contact not found' });
     return res.json(contact);
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch contact.') });
   }
 };
 
@@ -154,11 +156,23 @@ export const updateContact = async (req, res) => {
 
 export const deleteContact = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid contact ID.' });
+    }
     const contact = await Contact.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
     if (!contact) return res.status(404).json({ message: 'Contact not found' });
+
+    if (contact.group) {
+      const exactCount = await Contact.countDocuments({ userId: req.user._id, group: contact.group });
+      await ContactGroup.updateOne(
+        { userId: req.user._id, name: contact.group },
+        { $set: { contactCount: exactCount } }
+      );
+    }
+
     return res.json({ message: 'Contact deleted successfully' });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to delete contact.') });
   }
 };
 
@@ -168,10 +182,14 @@ export const bulkDelete = async (req, res) => {
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ message: 'No contact IDs provided' });
     }
-    const result = await Contact.deleteMany({ _id: { $in: ids }, userId: req.user._id });
+    const validIds = ids.filter((id) => isValidObjectId(String(id)));
+    if (validIds.length === 0) {
+      return res.status(400).json({ message: 'No valid contact IDs provided.' });
+    }
+    const result = await Contact.deleteMany({ _id: { $in: validIds }, userId: req.user._id });
     return res.json({ deletedCount: result.deletedCount });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to bulk delete contacts.') });
   }
 };
 
@@ -181,23 +199,26 @@ export const importContacts = async (req, res) => {
       return res.status(400).json({ message: 'Please upload a CSV or Excel file.' });
     }
 
-    const { group } = req.body;
+    const { group = '', category = '' } = req.body;
     let records = [];
 
-    // Parse Excel or CSV buffer
     const filename = req.file.originalname.toLowerCase();
     if (filename.endsWith('.xlsx') || filename.endsWith('.xls')) {
       const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
-      const sheetName = workbook.SheetNames[0];
+      const sheetName = workbook.SheetNames?.[0];
+      if (!sheetName) {
+        return res.status(400).json({ message: 'Spreadsheet contains no worksheets.' });
+      }
       records = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName]);
     } else {
-      // Parse CSV
       const rows = [];
       const stream = Readable.from(req.file.buffer.toString('utf-8'));
       await new Promise((resolve, reject) => {
         stream
           .pipe(csvParser())
-          .on('data', (data) => rows.push(data))
+          .on('data', (data) => {
+            if (rows.length < MAX_SPREADSHEET_ROWS + 1) rows.push(data);
+          })
           .on('end', () => {
             records = rows;
             resolve();
@@ -206,12 +227,20 @@ export const importContacts = async (req, res) => {
       });
     }
 
+    if (records.length > MAX_SPREADSHEET_ROWS) {
+      return res.status(400).json({ message: `Upload exceeds maximum ${MAX_SPREADSHEET_ROWS} rows per import.` });
+    }
+
+    const batchId = `contacts-${Date.now()}-${generateSecureToken(4)}`;
+    const seenInFileSet = new Set();
+    const existingDb = await Contact.find({ userId: req.user._id }).select('email').lean();
+    const existingDbSet = new Set(existingDb.map((d) => d.email.toLowerCase().trim()));
+
     let imported = 0;
     let duplicatesSkipped = 0;
     let invalidSkipped = 0;
 
     for (const row of records) {
-      // Normalize column header keys
       const normalized = {};
       Object.keys(row).forEach((k) => {
         const cleanKey = k.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -227,21 +256,20 @@ export const importContacts = async (req, res) => {
 
       const cleanEmail = String(email).trim().toLowerCase();
 
-      // Multi-level validation: syntax, domain DNS, MX record, and disposable check
+      if (seenInFileSet.has(cleanEmail) || existingDbSet.has(cleanEmail)) {
+        duplicatesSkipped++;
+        continue;
+      }
+
       const verifyRes = await emailVerificationService.verifyEmail({
         email: cleanEmail,
-        userId: req.user._id
+        userId: req.user._id,
+        seenInFileSet,
+        existingDbSet
       });
 
       if (verifyRes.status === 'Invalid' || verifyRes.syntax === 'invalid') {
         invalidSkipped++;
-        continue;
-      }
-
-      // Check duplicate
-      const existing = await Contact.findOne({ userId: req.user._id, email: cleanEmail });
-      if (existing) {
-        duplicatesSkipped++;
         continue;
       }
 
@@ -250,7 +278,9 @@ export const importContacts = async (req, res) => {
       const company = normalized.company || normalized.companyname || normalized.organization || '';
       const jobTitle = normalized.jobtitle || normalized.role || normalized.title || '';
       const phone = normalized.phone || normalized.mobile || normalized.phonenumber || '';
-      const contactGroup = group || normalized.group || '';
+      const contactGroup = String(group || normalized.group || '').trim();
+      const contactCategory = String(category || normalized.category || contactGroup || 'General').trim();
+      const now = new Date();
 
       await Contact.create({
         userId: req.user._id,
@@ -262,22 +292,50 @@ export const importContacts = async (req, res) => {
         jobTitle,
         phone,
         group: contactGroup,
-        verificationStatus: verifyRes.status || 'Valid',
-        verificationReason: verifyRes.reason || 'Verified on import'
+        category: contactCategory,
+        unsubscribeToken: generateSecureToken(24),
+        verificationStatus: verifyRes.status || 'Unknown',
+        verificationReason: verifyRes.reason || 'Verified on import',
+        verificationProvider: verifyRes.verificationProvider || 'DNS Engine',
+        verificationMethod: verifyRes.verificationMethod || 'dns_mx_smtp',
+        verificationDate: verifyRes.verificationDate ? new Date(verifyRes.verificationDate) : now,
+        verifiedAt: now,
+        verificationConfidence: verifyRes.verificationConfidence || 0,
+        nextReverificationDate: verifyRes.nextReverificationDate ? new Date(verifyRes.nextReverificationDate) : null,
+        importSourceFile: req.file.originalname,
+        importBatchId: batchId,
+        activityHistory: [{ action: 'contacts_import', details: `Imported from ${req.file.originalname}`, timestamp: now }]
       });
 
+      existingDbSet.add(cleanEmail);
       imported++;
     }
+
+    await ImportBatch.create({
+      userId: req.user._id,
+      batchId,
+      source: 'contacts-import',
+      filename: req.file.originalname,
+      category: category || group || 'General',
+      group,
+      totalRows: records.length,
+      importedCount: imported,
+      duplicateCount: duplicatesSkipped,
+      invalidCount: invalidSkipped,
+      skippedCount: duplicatesSkipped + invalidSkipped,
+      status: imported > 0 ? (duplicatesSkipped + invalidSkipped > 0 ? 'partial' : 'completed') : 'failed'
+    }).catch(() => {});
 
     return res.json({
       imported,
       duplicatesSkipped,
       invalidSkipped,
-      totalRows: records.length
+      totalRows: records.length,
+      batchId
     });
   } catch (err) {
-    console.error('Import error:', err);
-    return res.status(500).json({ message: err.message || 'Error processing spreadsheet file.' });
+    console.error('Import error:', err.message);
+    return res.status(500).json({ message: safeErrorMessage(err, 'Error processing spreadsheet file.') });
   }
 };
 
@@ -521,6 +579,20 @@ export const getCategoryStats = async (req, res) => {
       verificationCounts
     });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch category statistics.') });
+  }
+};
+
+export const getImportHistory = async (req, res) => {
+  try {
+    const { page = 1, limit = 20 } = req.query;
+    const { limit: safeLimit, skip, page: safePage } = clampPagination(page, limit, 100);
+    const [batches, total] = await Promise.all([
+      ImportBatch.find({ userId: req.user._id }).sort({ createdAt: -1 }).skip(skip).limit(safeLimit),
+      ImportBatch.countDocuments({ userId: req.user._id })
+    ]);
+    return res.json({ batches, total, page: safePage, limit: safeLimit });
+  } catch (err) {
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch import history.') });
   }
 };

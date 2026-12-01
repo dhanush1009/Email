@@ -18,6 +18,7 @@ import {
 import StatCard from '../components/common/StatCard';
 import { analyticsService } from '../services/analyticsService';
 import { campaignService } from '../services/campaignService';
+import { useNotification } from '../context/NotificationContext';
 import { formatDate, formatNumber, formatPercent } from '../utils/formatters';
 import {
   ResponsiveContainer,
@@ -40,7 +41,10 @@ const AnalyticsPage = () => {
   const [recipientLogs, setRecipientLogs] = useState([]);
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchRecipient, setSearchRecipient] = useState('');
+  const [page, setPage] = useState(1);
+  const [totalLogs, setTotalLogs] = useState(0);
   const [loading, setLoading] = useState(true);
+  const { error } = useNotification();
 
   // Load campaigns list for campaign dropdown
   useEffect(() => {
@@ -53,34 +57,48 @@ const AnalyticsPage = () => {
           setActiveCampaignId(list[0]._id || list[0].id);
         }
       } catch (err) {
-        console.error('Failed to load campaigns:', err);
+        error(err.response?.data?.message || 'Failed to load campaigns.');
       }
     };
     fetchCampaigns();
   }, []);
 
-  const loadCampaignAnalytics = async () => {
-    if (!activeCampaignId) return;
+  const loadCampaignAnalytics = async (targetPage = page) => {
+    if (!activeCampaignId) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const [analyticsRes, logsRes] = await Promise.all([
         analyticsService.getCampaignAnalytics(activeCampaignId),
-        analyticsService.getRecipientLogs(activeCampaignId, { status: statusFilter !== 'all' ? statusFilter : undefined, search: searchRecipient })
+        analyticsService.getRecipientLogs(activeCampaignId, {
+          status: statusFilter !== 'all' ? statusFilter : undefined,
+          search: searchRecipient,
+          page: targetPage,
+          limit: 25
+        })
       ]);
       setAnalytics(analyticsRes);
       setRecipientLogs(logsRes.logs || []);
+      setTotalLogs(logsRes.total || 0);
     } catch (err) {
-      console.error('Failed to load campaign analytics:', err);
+      error(err.response?.data?.message || 'Failed to load campaign analytics.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (activeCampaignId) {
-      loadCampaignAnalytics();
+    if (!activeCampaignId) {
+      if (campaigns.length === 0) setLoading(false);
+      return;
     }
-  }, [activeCampaignId, statusFilter]);
+    const timer = setTimeout(() => {
+      loadCampaignAnalytics(page);
+    }, searchRecipient ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [activeCampaignId, statusFilter, searchRecipient, page]);
 
   const stats = analytics?.stats;
   const currentCampaign = campaigns.find(c => (c._id || c.id) === activeCampaignId);
@@ -105,7 +123,10 @@ const AnalyticsPage = () => {
         <div className="flex items-center gap-2 self-start sm:self-auto">
           <select
             value={activeCampaignId}
-            onChange={(e) => setActiveCampaignId(e.target.value)}
+            onChange={(e) => {
+              setPage(1);
+              setActiveCampaignId(e.target.value);
+            }}
             className="px-3.5 py-2 text-xs sm:text-sm font-semibold bg-white border border-slate-300 rounded-xl shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-500/20 text-slate-800 max-w-xs"
           >
             {campaigns.map((c) => (
@@ -116,7 +137,7 @@ const AnalyticsPage = () => {
           </select>
 
           <button
-            onClick={loadCampaignAnalytics}
+            onClick={() => loadCampaignAnalytics(page)}
             className="p-2 rounded-xl bg-white border border-slate-200 text-slate-600 hover:text-slate-900 shadow-sm"
             title="Refresh"
           >
@@ -129,35 +150,35 @@ const AnalyticsPage = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <StatCard
           title="Emails Sent"
-          value={formatNumber(stats?.sent || currentCampaign?.totalRecipients || 0)}
+          value={formatNumber(stats?.sent ?? currentCampaign?.totalRecipients ?? 0)}
           icon={Send}
           color="blue"
           subtitle="Dispatched from MailFlow"
         />
         <StatCard
           title="SMTP Accepted"
-          value={formatNumber(stats?.accepted || stats?.delivered || 0)}
+          value={formatNumber(stats?.accepted ?? stats?.delivered ?? 0)}
           icon={MailCheck}
           color="brand"
           subtitle="Accepted by mail server"
         />
         <StatCard
           title="Delivered"
-          value={formatNumber(stats?.delivered || currentCampaign?.deliveredCount || 0)}
+          value={formatNumber(stats?.delivered ?? currentCampaign?.deliveredCount ?? 0)}
           icon={CheckCircle2}
           color="emerald"
           subtitle="Confirmed delivered to inbox"
         />
         <StatCard
           title="Opens"
-          value={formatNumber(stats?.opened || currentCampaign?.openedCount || 0)}
+          value={formatNumber(stats?.opened ?? currentCampaign?.openedCount ?? 0)}
           icon={Eye}
           color="purple"
-          subtitle={`${formatPercent(stats?.openRate || 0)} open rate`}
+          subtitle={`${formatPercent(stats?.openRate ?? 0)} open rate`}
         />
         <StatCard
           title="Failed / Bounced"
-          value={formatNumber(stats?.failed || currentCampaign?.failedCount || 0)}
+          value={formatNumber(stats?.failed ?? currentCampaign?.failedCount ?? 0)}
           icon={XCircle}
           color="rose"
           subtitle="Delivery errors & bounces"
@@ -173,11 +194,11 @@ const AnalyticsPage = () => {
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
               data={[
-                { name: 'Sent', count: stats?.sent || currentCampaign?.totalRecipients || 0 },
-                { name: 'Accepted', count: stats?.accepted || stats?.delivered || 0 },
-                { name: 'Delivered', count: stats?.delivered || currentCampaign?.deliveredCount || 0 },
-                { name: 'Opened', count: stats?.opened || currentCampaign?.openedCount || 0 },
-                { name: 'Failed', count: stats?.failed || currentCampaign?.failedCount || 0 }
+                { name: 'Sent', count: stats?.sent ?? currentCampaign?.totalRecipients ?? 0 },
+                { name: 'Accepted', count: stats?.accepted ?? stats?.delivered ?? 0 },
+                { name: 'Delivered', count: stats?.delivered ?? currentCampaign?.deliveredCount ?? 0 },
+                { name: 'Opened', count: stats?.opened ?? currentCampaign?.openedCount ?? 0 },
+                { name: 'Failed', count: stats?.failed ?? currentCampaign?.failedCount ?? 0 }
               ]}
               margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
             >
@@ -202,9 +223,25 @@ const AnalyticsPage = () => {
           </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-56">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchRecipient}
+                onChange={(e) => {
+                  setPage(1);
+                  setSearchRecipient(e.target.value);
+                }}
+                placeholder="Search recipient email..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none"
+              />
+            </div>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setPage(1);
+                setStatusFilter(e.target.value);
+              }}
               className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl focus:outline-none"
             >
               <option value="all">All Statuses</option>
@@ -262,8 +299,14 @@ const AnalyticsPage = () => {
                     <td className="py-3 px-5">
                       {log.errorMessage ? (
                         <span className="text-rose-600 font-mono text-[11px]">{log.errorMessage}</span>
+                      ) : log.status === 'delivered' || log.status === 'opened' || log.status === 'clicked' ? (
+                        <span className="text-emerald-700 text-[11px]">
+                          250 OK Accepted {log.isBotSuspected ? '• Bot/Scanner Activity Suspected' : log.openCount ? `• ${log.openCount} open(s)` : ''}
+                        </span>
                       ) : (
-                        <span className="text-slate-400 text-[11px]">250 2.0.0 OK (Queued mail for delivery)</span>
+                        <span className="text-slate-400 text-[11px]">
+                          Status: {log.status || 'queued'}
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -278,6 +321,32 @@ const AnalyticsPage = () => {
             </tbody>
           </table>
         </div>
+
+        {totalLogs > 25 && (
+          <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+            <span>
+              Showing page {page} of {Math.ceil(totalLogs / 25)} ({formatNumber(totalLogs)} logs)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 disabled:opacity-40"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={page * 25 >= totalLogs}
+                onClick={() => setPage((p) => p + 1)}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

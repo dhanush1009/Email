@@ -12,6 +12,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { campaignService } from '../services/campaignService';
+import { analyticsService } from '../services/analyticsService';
 import { useNotification } from '../context/NotificationContext';
 import { formatDate } from '../utils/formatters';
 
@@ -19,16 +20,21 @@ const SchedulerPage = () => {
   const [scheduledCampaigns, setScheduledCampaigns] = useState([]);
   const [currentDate, setCurrentDate] = useState(new Date());
   const [loading, setLoading] = useState(true);
+  const [systemHealth, setSystemHealth] = useState(null);
 
   const { success, error } = useNotification();
 
   const loadScheduled = async () => {
     setLoading(true);
     try {
-      const res = await campaignService.getCampaigns({ status: 'scheduled' });
+      const [res, healthRes] = await Promise.all([
+        campaignService.getCampaigns({ status: 'scheduled' }),
+        analyticsService.getSystemHealth().catch(() => null)
+      ]);
       setScheduledCampaigns(res.campaigns || []);
+      if (healthRes) setSystemHealth(healthRes);
     } catch (err) {
-      console.error('Failed to load scheduled campaigns:', err);
+      error(err.response?.data?.message || 'Failed to load scheduled campaigns.');
     } finally {
       setLoading(false);
     }
@@ -238,12 +244,19 @@ const SchedulerPage = () => {
                       <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-100 text-slate-600">
                         <span className="flex items-center gap-1 font-medium text-purple-700">
                           <Clock className="w-3 h-3" />
-                          <span>{formatDate(camp.scheduledAt, { includeTime: true })}</span>
+                          <span>
+                            {formatDate(camp.scheduledAt, { includeTime: true })} ({camp.timezone || 'UTC'})
+                          </span>
                         </span>
                         <span className="font-semibold text-slate-800">
                           {camp.totalRecipients || 0} contacts
                         </span>
                       </div>
+                      {camp.scheduledAt && new Date(camp.scheduledAt) < new Date() && (
+                        <div className="text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
+                          Overdue — awaiting worker pickup
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -256,8 +269,26 @@ const SchedulerPage = () => {
             </div>
           </div>
 
-          <div className="pt-4 border-t border-slate-100 text-xs text-slate-500">
-            <span className="font-semibold text-slate-700">Cron & Redis Watchdog:</span> Active
+          <div className="pt-4 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-between">
+            <span>
+              <span className="font-semibold text-slate-700">Cron & Redis Watchdog:</span>{' '}
+              {systemHealth ? (
+                systemHealth.redis?.connected ? (
+                  <span className="text-emerald-700 font-semibold">Active (Upstash Redis)</span>
+                ) : (
+                  <span className="text-amber-700 font-semibold">
+                    {systemHealth.redis?.mode === 'degraded-paused' ? 'Degraded (Redis Offline — Paused)' : 'Local In-Memory Fallback'}
+                  </span>
+                )
+              ) : (
+                'Checking...'
+              )}
+            </span>
+            {systemHealth?.scheduler?.overdueScheduledCount > 0 && (
+              <span className="text-amber-700 font-semibold">
+                {systemHealth.scheduler.overdueScheduledCount} overdue
+              </span>
+            )}
           </div>
         </div>
       </div>

@@ -3,12 +3,82 @@ import net from 'net';
 import * as XLSX from 'xlsx';
 import Contact from '../models/Contact.js';
 import EmailLog from '../models/EmailLog.js';
+import { sanitizeSpreadsheetCell } from '../utils/validators.js';
 
 const dnsPromises = dns.promises;
 
-// Caches to avoid redundant lookups and SMTP probe flood
+// Bounded caches to avoid redundant lookups and unbounded memory growth
+const MAX_CACHE_ENTRIES = 5000;
 const mailboxCache = new Map();
 const catchAllCache = new Map();
+const dnsCache = new Map();
+
+const setBoundedCache = (map, key, value) => {
+  if (map.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+};
+
+const attachVerificationMetadata = (result, methodOverride = null) => {
+  const status = result.status || 'Unknown';
+  const now = new Date();
+  let confidence = 25;
+  let reverificationDays = 7;
+
+  switch (status) {
+    case 'Valid':
+      confidence = result.mailbox === 'deliverable' ? 95 : 80;
+      reverificationDays = 30;
+      break;
+    case 'Invalid':
+      confidence = 95;
+      reverificationDays = 90;
+      break;
+    case 'Risky':
+      confidence = 85;
+      reverificationDays = 60;
+      break;
+    case 'Role-Based':
+      confidence = result.mailbox === 'deliverable' ? 75 : 50;
+      reverificationDays = 14;
+      break;
+    case 'Catch-All':
+      confidence = 45;
+      reverificationDays = 14;
+      break;
+    case 'Duplicate':
+      confidence = 100;
+      reverificationDays = 30;
+      break;
+    case 'Unknown':
+    default:
+      confidence = 25;
+      reverificationDays = 3;
+      break;
+  }
+
+  const nextReverificationDate = new Date(now.getTime() + reverificationDays * 24 * 60 * 60 * 1000);
+
+  return {
+    ...result,
+    verificationMethod:
+      methodOverride ||
+      result.verificationMethod ||
+      (result.verificationProvider?.includes('SMTP')
+        ? 'smtp_rcpt_probe'
+        : result.verificationProvider?.includes('Syntax')
+        ? 'syntax_check'
+        : result.verificationProvider?.includes('DNS')
+        ? 'dns_mx_check'
+        : 'external_provider_api'),
+    verificationDate: now.toISOString(),
+    verificationConfidence: confidence,
+    verificationReason: result.reason || '',
+    nextReverificationDate: nextReverificationDate.toISOString()
+  };
+};
 
 // RFC 5322 simplified standard email regex
 const EMAIL_SYNTAX_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
@@ -49,9 +119,6 @@ const ROLE_BASED_PREFIXES = new Set([
   'office', 'team', 'hello', 'press', 'media', 'legal', 'compliance', 'abuse', 'security',
   'privacy', 'finance', 'accounting', 'operations', 'inquiries', 'feedback', 'service'
 ]);
-
-// DNS Cache to avoid redundant lookups for same domains in a file
-const dnsCache = new Map();
 
 /**
  * Timeout wrapper for promises
@@ -203,7 +270,7 @@ export const emailVerificationService = {
             mxHost: null,
             reason: 'Domain explicitly rejects incoming emails (Null MX configured)'
           };
-          dnsCache.set(d, result);
+          setBoundedCache(dnsCache, d, result);
           return result;
         }
 
@@ -220,7 +287,7 @@ export const emailVerificationService = {
           mxHost: primaryHost,
           reason: `Active mail exchange verified (${primaryHost})`
         };
-        dnsCache.set(d, result);
+        setBoundedCache(dnsCache, d, result);
         return result;
       }
     } catch (err) {
@@ -239,7 +306,7 @@ export const emailVerificationService = {
               mxHost: null,
               reason: 'Domain exists, but has no dedicated MX mail server records'
             };
-            dnsCache.set(d, result);
+            setBoundedCache(dnsCache, d, result);
             return result;
           }
         } catch {
@@ -253,7 +320,7 @@ export const emailVerificationService = {
             mxHost: null,
             reason: 'Domain does not exist or has no active DNS records (NXDOMAIN)'
           };
-          dnsCache.set(d, result);
+          setBoundedCache(dnsCache, d, result);
           return result;
         }
       }
@@ -276,7 +343,7 @@ export const emailVerificationService = {
           ? 'DNS lookup timed out or DNS server unreachable'
           : `DNS query failed (${err.code || err.message})`
       };
-      dnsCache.set(d, result);
+      setBoundedCache(dnsCache, d, result);
       return result;
     }
 
@@ -289,7 +356,7 @@ export const emailVerificationService = {
       mxHost: null,
       reason: 'No mail exchange records found for domain'
     };
-    dnsCache.set(d, fallbackResult);
+    setBoundedCache(dnsCache, d, fallbackResult);
     return fallbackResult;
   },
 
@@ -322,7 +389,7 @@ export const emailVerificationService = {
           status: 'Catch-All',
           reason: `Catch-all domain (${domain}): Server accepts arbitrary addresses, mailbox existence unconfirmed`
         };
-        mailboxCache.set(cleanEmail, catchAllRes);
+        setBoundedCache(mailboxCache, cleanEmail, catchAllRes);
         return catchAllRes;
       }
     }
@@ -335,7 +402,7 @@ export const emailVerificationService = {
         if (!resolved) {
           resolved = true;
           try { if (socket) socket.destroy(); } catch (_) {}
-          mailboxCache.set(cleanEmail, res);
+          setBoundedCache(mailboxCache, cleanEmail, res);
           resolve(res);
         }
       };
@@ -414,7 +481,7 @@ export const emailVerificationService = {
           socket.write('RSET\r\nQUIT\r\n');
           if (msg.startsWith('250')) {
             // Both target address AND random probe address were accepted -> Catch-All Domain
-            catchAllCache.set(domain, true);
+            setBoundedCache(catchAllCache, domain, true);
             safeResolve({
               mailbox: 'catch-all',
               deliverability: 'CATCH_ALL',
@@ -424,7 +491,7 @@ export const emailVerificationService = {
             });
           } else {
             // Target address was accepted (250 OK) and random address was rejected -> Mailbox SPECIFICALLY exists!
-            catchAllCache.set(domain, false);
+            setBoundedCache(catchAllCache, domain, false);
             safeResolve({
               mailbox: 'deliverable',
               deliverability: 'DELIVERABLE',
@@ -875,6 +942,11 @@ export const emailVerificationService = {
    * Multi-Level Verification Pipeline for a single contact record or email string
    */
   verifyEmail: async (input = {}) => {
+    const res = await emailVerificationService._verifyEmailCore(input);
+    return attachVerificationMetadata(res);
+  },
+
+  _verifyEmailCore: async (input = {}) => {
     const params = typeof input === 'string' ? { email: input } : (input || {});
     const {
       name = '',
@@ -944,9 +1016,31 @@ export const emailVerificationService = {
     seenInFileSet.add(cleanEmail);
 
     // ==========================================
-    // In-Database Duplicate Flagging (Does not block verification)
+    // In-Database Duplicate Detection
     // ==========================================
-    const isDuplicateInDb = existingDbSet.has(cleanEmail);
+    if (existingDbSet.has(cleanEmail)) {
+      return {
+        name,
+        email: cleanEmail,
+        company,
+        syntax: 'valid',
+        domain: 'valid',
+        mx: 'skipped',
+        mailbox: 'skipped',
+        status: 'Duplicate',
+        reason: 'Email address already exists in contacts database',
+        mxHost: null,
+        domainStatus: 'Duplicate',
+        mxRecordStatus: 'Skipped',
+        disposableStatus: 'No',
+        isDisposable: false,
+        isRoleBased: false,
+        isDuplicate: true,
+        canImport: false,
+        spamScore: 0.2,
+        verificationProvider: 'Deduplication Engine'
+      };
+    }
 
     // ==========================================
     // LEVEL D & E Pre-computation
@@ -1495,15 +1589,17 @@ export const emailVerificationService = {
   generateReport: ({ results, filename = 'Email_Verification_Report', format = 'xlsx' }) => {
     const reportRows = results.map((r, index) => ({
       '#': index + 1,
-      'Email Address': r.email,
-      'Contact Name': r.name || '',
-      Company: r.company || '',
-      Syntax: r.syntax || 'N/A',
-      Domain: r.domain || r.domainStatus || 'N/A',
-      'MX Records': r.mx || (r.mxHost ? `Active (${r.mxHost})` : 'N/A'),
-      'Mailbox Verification': r.mailbox || 'unverified',
-      'Final Status': r.status,
-      'Verification Reason': r.reason,
+      'Email Address': sanitizeSpreadsheetCell(r.email),
+      'Contact Name': sanitizeSpreadsheetCell(r.name || ''),
+      Company: sanitizeSpreadsheetCell(r.company || ''),
+      Syntax: sanitizeSpreadsheetCell(r.syntax || 'N/A'),
+      Domain: sanitizeSpreadsheetCell(r.domain || r.domainStatus || 'N/A'),
+      'MX Records': sanitizeSpreadsheetCell(r.mx || (r.mxHost ? `Active (${r.mxHost})` : 'N/A')),
+      'Mailbox Verification': sanitizeSpreadsheetCell(r.mailbox || 'unverified'),
+      'Final Status': sanitizeSpreadsheetCell(r.status),
+      Confidence: `${r.verificationConfidence ?? 0}%`,
+      Method: sanitizeSpreadsheetCell(r.verificationMethod || ''),
+      'Verification Reason': sanitizeSpreadsheetCell(r.reason),
       'Disposable Email': r.isDisposable ? 'Yes' : 'No',
       'Role-Based': r.isRoleBased ? 'Yes' : 'No',
       'Verification Date': new Date().toISOString().split('T')[0]

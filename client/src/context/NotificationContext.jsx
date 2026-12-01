@@ -1,28 +1,47 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
 import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from 'lucide-react';
 
 const NotificationContext = createContext(null);
 
 export const NotificationProvider = ({ children }) => {
   const [toasts, setToasts] = useState([]);
-
-  const addToast = useCallback((message, type = 'info', duration = 4000) => {
-    const id = Date.now() + Math.random().toString(36).substring(2, 7);
-    setToasts((prev) => [...prev, { id, message, type }]);
-
-    if (duration > 0) {
-      setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, duration);
-    }
-  }, []);
+  const timersRef = useRef(new Map());
 
   const removeToast = useCallback((id) => {
+    const timer = timersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  useEffect(() => {
+    return () => {
+      for (const timer of timersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      timersRef.current.clear();
+    };
+  }, []);
+
+  const addToast = useCallback(
+    (message, type = 'info', duration = 4000) => {
+      const id = Date.now() + Math.random().toString(36).substring(2, 7);
+      setToasts((prev) => [...prev, { id, message, type }]);
+
+      if (duration > 0) {
+        const timer = setTimeout(() => {
+          removeToast(id);
+        }, duration);
+        timersRef.current.set(id, timer);
+      }
+    },
+    [removeToast]
+  );
+
   const success = useCallback((msg, duration) => addToast(msg, 'success', duration), [addToast]);
-  const error = useCallback((msg, duration) => addToast(msg, 'error', duration || 5000), [addToast]);
+  const error = useCallback((msg, duration) => addToast(msg, 'error', duration ?? 5000), [addToast]);
   const warning = useCallback((msg, duration) => addToast(msg, 'warning', duration), [addToast]);
   const info = useCallback((msg, duration) => addToast(msg, 'info', duration), [addToast]);
 
@@ -51,9 +70,7 @@ export const NotificationProvider = ({ children }) => {
               className={`pointer-events-auto flex items-start gap-3 p-4 rounded-xl shadow-lg border transition-all duration-300 transform translate-y-0 ${bgClass}`}
             >
               {icon}
-              <div className="flex-1 text-sm font-medium leading-relaxed">
-                {toast.message}
-              </div>
+              <div className="flex-1 text-sm font-medium leading-relaxed">{toast.message}</div>
               <button
                 onClick={() => removeToast(toast.id)}
                 className="text-slate-400 hover:text-slate-600 shrink-0 p-0.5 rounded-lg transition-colors"

@@ -42,8 +42,10 @@ const CampaignBuilderPage = () => {
   // Campaign Form State
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [senderName, setSenderName] = useState(user?.name || 'Befhue Company');
-  const [senderEmail, setSenderEmail] = useState(user?.email || 'sdhanush1009@gmail.com');
+  const [senderName, setSenderName] = useState(user?.smtpSettings?.fromName || user?.company || user?.name || '');
+  const [senderEmail, setSenderEmail] = useState(user?.smtpSettings?.fromEmail || user?.email || '');
+  const [draftId, setDraftId] = useState(editId || null);
+  const [audienceSummary, setAudienceSummary] = useState(null);
   const [replyTo, setReplyTo] = useState('');
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
@@ -103,8 +105,9 @@ const CampaignBuilderPage = () => {
             if (camp.scheduledAt) {
               setIsScheduled(true);
               const d = new Date(camp.scheduledAt);
-              setScheduleDate(d.toISOString().split('T')[0]);
-              setScheduleTime(d.toTimeString().substring(0, 5));
+              const pad = (n) => String(n).padStart(2, '0');
+              setScheduleDate(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+              setScheduleTime(`${pad(d.getHours())}:${pad(d.getMinutes())}`);
             }
             if (camp.followUpConfig) {
               setEnableFollowUps(camp.followUpConfig.enabled !== false);
@@ -207,6 +210,21 @@ const CampaignBuilderPage = () => {
     };
   };
 
+  useEffect(() => {
+    let active = true;
+    const fetchAudience = async () => {
+      try {
+        const res = await campaignService.getAudienceSummary({
+          recipientType,
+          group: recipientType === 'group' ? selectedGroup : undefined
+        });
+        if (active) setAudienceSummary(res);
+      } catch (_) {}
+    };
+    fetchAudience();
+    return () => { active = false; };
+  }, [recipientType, selectedGroup]);
+
   // Save Draft
   const handleSaveDraft = async () => {
     if (!name.trim()) {
@@ -215,11 +233,13 @@ const CampaignBuilderPage = () => {
     }
     setIsSubmitting(true);
     try {
+      const targetId = editId || draftId;
       const data = buildCampaignData('draft');
-      if (editId) {
-        await campaignService.updateCampaign(editId, data);
+      if (targetId) {
+        await campaignService.updateCampaign(targetId, data);
       } else {
-        await campaignService.createCampaign(data);
+        const created = await campaignService.createCampaign(data);
+        setDraftId(created._id || created.id);
       }
       success('Campaign draft saved successfully!');
       navigate('/campaigns');
@@ -256,16 +276,29 @@ const CampaignBuilderPage = () => {
       return;
     }
 
+    if (isScheduled) {
+      if (!scheduleDate || !scheduleTime) {
+        error('Please choose a schedule date and time.');
+        return;
+      }
+      const parsedSchedule = new Date(`${scheduleDate}T${scheduleTime}:00`);
+      if (Number.isNaN(parsedSchedule.getTime()) || parsedSchedule <= new Date()) {
+        error('Scheduled date and time must be in the future.');
+        return;
+      }
+    }
+
     setIsSubmitting(true);
     try {
-      const data = buildCampaignData(isScheduled ? 'scheduled' : 'processing');
-      let campaignId = editId;
+      const data = buildCampaignData('draft');
+      let campaignId = editId || draftId;
 
-      if (editId) {
-        await campaignService.updateCampaign(editId, data);
+      if (campaignId) {
+        await campaignService.updateCampaign(campaignId, data);
       } else {
         const created = await campaignService.createCampaign(data);
         campaignId = created._id || created.id;
+        setDraftId(campaignId);
       }
 
       if (isScheduled) {
@@ -547,7 +580,7 @@ const CampaignBuilderPage = () => {
                 <div>
                   <div>All Verified Contacts</div>
                   <div className="text-[11px] font-normal text-slate-400">
-                    Send to all active contacts ({contacts.length} total)
+                    Send to {audienceSummary?.recipientType === 'all' ? (audienceSummary.eligibleCount ?? contacts.length) : contacts.length} eligible active contacts
                   </div>
                 </div>
               </label>

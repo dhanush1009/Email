@@ -2,40 +2,60 @@ import Campaign from '../models/Campaign.js';
 import Contact from '../models/Contact.js';
 import EmailLog from '../models/EmailLog.js';
 import ScheduledJob from '../models/ScheduledJob.js';
+import User from '../models/User.js';
 import { dispatchCampaign } from '../jobs/emailQueue.js';
 import { emailService } from '../services/emailService.js';
 import { personalizeContent, personalizeSubject } from '../utils/personalize.js';
+import { sanitizeEmailHtml } from '../utils/sanitizeHtml.js';
+import { safeErrorMessage } from '../utils/crypto.js';
+import {
+  isValidObjectId,
+  escapeRegex,
+  clampPagination,
+  isValidEmail,
+  hasCRLF,
+  sanitizeHeaderValue
+} from '../utils/validators.js';
 
 export const getCampaigns = async (req, res) => {
   try {
-    const { search, status } = req.query;
+    const { search, status, page = 1, limit = 50 } = req.query;
+    const { limit: safeLimit, skip, page: safePage } = clampPagination(page, limit, 100);
     const query = { userId: req.user._id };
 
     if (status && status !== 'all') {
-      query.status = status;
+      query.status = String(status);
     }
 
     if (search) {
+      const safeSearch = escapeRegex(search);
       query.$or = [
-        { name: { $regex: search, $options: 'i' } },
-        { subject: { $regex: search, $options: 'i' } }
+        { name: { $regex: safeSearch, $options: 'i' } },
+        { subject: { $regex: safeSearch, $options: 'i' } }
       ];
     }
 
-    const campaigns = await Campaign.find(query).sort({ createdAt: -1 });
-    return res.json({ campaigns });
+    const [campaigns, total] = await Promise.all([
+      Campaign.find(query).sort({ createdAt: -1 }).skip(skip).limit(safeLimit),
+      Campaign.countDocuments(query)
+    ]);
+
+    return res.json({ campaigns, total, page: safePage, limit: safeLimit });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch campaigns.') });
   }
 };
 
 export const getCampaign = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
     return res.json(campaign);
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch campaign.') });
   }
 };
 
@@ -53,68 +73,172 @@ export const createCampaign = async (req, res) => {
       group,
       scheduledAt,
       timezone,
-      status
+      status,
+      followUpConfig
     } = req.body;
 
     if (!name || !subject || !body || !senderEmail || !senderName) {
       return res.status(400).json({ message: 'Please complete all required campaign fields.' });
     }
 
+    if (!isValidEmail(senderEmail) || (replyTo && !isValidEmail(replyTo))) {
+      return res.status(400).json({ message: 'Please provide valid sender/reply-to email addresses.' });
+    }
+
+    if (hasCRLF(senderName) || hasCRLF(senderEmail) || hasCRLF(replyTo) || hasCRLF(subject)) {
+      return res.status(400).json({ message: 'Invalid newline characters detected in campaign headers.' });
+    }
+
+    let parsedSchedule;
+    if (scheduledAt) {
+      parsedSchedule = new Date(scheduledAt);
+      if (Number.isNaN(parsedSchedule.getTime())) {
+        return res.status(400).json({ message: 'Invalid scheduledAt date.' });
+      }
+    }
+
+    // Never allow client to force completed/processing without going through /send
+    const allowedInitialStatuses = new Set(['draft', 'scheduled']);
+    const initialStatus = parsedSchedule
+      ? 'scheduled'
+      : allowedInitialStatuses.has(status)
+      ? status
+      : 'draft';
+
     const campaign = await Campaign.create({
       userId: req.user._id,
-      name,
-      description: description || '',
-      senderName,
-      senderEmail,
-      replyTo: replyTo || '',
-      subject,
-      body,
-      recipientType: recipientType || 'all',
-      group: group || '',
-      scheduledAt: scheduledAt ? new Date(scheduledAt) : undefined,
-      timezone: timezone || 'UTC',
-      status: status || (scheduledAt ? 'scheduled' : 'draft'),
-      followUpConfig: req.body.followUpConfig || undefined
+      name: String(name).trim(),
+      description: description ? String(description).trim() : '',
+      senderName: sanitizeHeaderValue(senderName),
+      senderEmail: sanitizeHeaderValue(senderEmail),
+      replyTo: replyTo ? sanitizeHeaderValue(replyTo) : '',
+      subject: sanitizeHeaderValue(subject),
+      body: sanitizeEmailHtml(String(body)),
+      recipientType: ['all', 'group', 'csv'].includes(recipientType) ? recipientType : 'all',
+      group: group ? String(group).trim() : '',
+      scheduledAt: parsedSchedule,
+      timezone: timezone ? String(timezone).trim() : 'UTC',
+      status: initialStatus,
+      followUpConfig: followUpConfig && typeof followUpConfig === 'object' ? followUpConfig : undefined
     });
 
-    if (scheduledAt) {
-      await ScheduledJob.create({
-        campaignId: campaign._id,
-        userId: req.user._id,
-        scheduledAt: new Date(scheduledAt),
-        timezone: timezone || 'UTC',
-        status: 'pending'
-      });
+    if (parsedSchedule) {
+      await ScheduledJob.findOneAndUpdate(
+        { campaignId: campaign._id },
+        {
+          userId: req.user._id,
+          campaignId: campaign._id,
+          scheduledAt: parsedSchedule,
+          timezone: campaign.timezone,
+          status: 'pending',
+          errorMessage: ''
+        },
+        { upsert: true }
+      );
     }
 
     return res.status(201).json(campaign);
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to create campaign.') });
   }
 };
 
 export const updateCampaign = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
 
-    Object.assign(campaign, req.body);
-    await campaign.save();
+    // Strict whitelist: never allow overriding userId or metric counters
+    const {
+      name,
+      description,
+      senderName,
+      senderEmail,
+      replyTo,
+      subject,
+      body,
+      recipientType,
+      group,
+      scheduledAt,
+      timezone,
+      followUpConfig
+    } = req.body || {};
 
+    if (senderEmail !== undefined && !isValidEmail(senderEmail)) {
+      return res.status(400).json({ message: 'Invalid sender email address.' });
+    }
+    if (replyTo !== undefined && replyTo !== '' && !isValidEmail(replyTo)) {
+      return res.status(400).json({ message: 'Invalid reply-to email address.' });
+    }
+    if (hasCRLF(senderName) || hasCRLF(senderEmail) || hasCRLF(replyTo) || hasCRLF(subject)) {
+      return res.status(400).json({ message: 'Invalid characters in campaign headers.' });
+    }
+
+    if (name !== undefined) campaign.name = String(name).trim();
+    if (description !== undefined) campaign.description = String(description || '').trim();
+    if (senderName !== undefined) campaign.senderName = sanitizeHeaderValue(senderName);
+    if (senderEmail !== undefined) campaign.senderEmail = sanitizeHeaderValue(senderEmail);
+    if (replyTo !== undefined) campaign.replyTo = sanitizeHeaderValue(replyTo);
+    if (subject !== undefined) campaign.subject = sanitizeHeaderValue(subject);
+    if (body !== undefined) campaign.body = sanitizeEmailHtml(String(body));
+    if (recipientType !== undefined && ['all', 'group', 'csv'].includes(recipientType)) {
+      campaign.recipientType = recipientType;
+    }
+    if (group !== undefined) campaign.group = String(group || '').trim();
+    if (timezone !== undefined) campaign.timezone = String(timezone || 'UTC').trim();
+    if (followUpConfig && typeof followUpConfig === 'object') {
+      campaign.followUpConfig = {
+        ...campaign.followUpConfig,
+        ...followUpConfig
+      };
+    }
+
+    if (scheduledAt !== undefined) {
+      if (scheduledAt === null || scheduledAt === '') {
+        campaign.scheduledAt = undefined;
+      } else {
+        const parsed = new Date(scheduledAt);
+        if (Number.isNaN(parsed.getTime())) {
+          return res.status(400).json({ message: 'Invalid scheduledAt date.' });
+        }
+        campaign.scheduledAt = parsed;
+      }
+    }
+
+    await campaign.save();
     return res.json(campaign);
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to update campaign.') });
   }
 };
 
 export const deleteCampaign = async (req, res) => {
   try {
-    await Campaign.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
-    await ScheduledJob.deleteMany({ campaignId: req.params.id });
-    await EmailLog.deleteMany({ campaignId: req.params.id });
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
+
+    // Critical ownership guard before deleting dependent ScheduledJob / EmailLog records
+    const deletedCampaign = await Campaign.findOneAndDelete({
+      _id: req.params.id,
+      userId: req.user._id
+    });
+
+    if (!deletedCampaign) {
+      return res.status(404).json({ message: 'Campaign not found' });
+    }
+
+    await Promise.all([
+      ScheduledJob.deleteMany({ campaignId: deletedCampaign._id, userId: req.user._id }),
+      EmailLog.deleteMany({ campaignId: deletedCampaign._id, userId: req.user._id })
+    ]);
+
     return res.json({ message: 'Campaign and associated logs removed' });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to delete campaign.') });
   }
 };
 
@@ -125,31 +249,26 @@ export const getAudienceSummary = async (req, res) => {
 
     const baseQuery = { userId };
     if (recipientType === 'group' && group) {
-      baseQuery.group = group;
+      baseQuery.group = String(group).trim();
     }
 
-    const [
-      total,
-      unsubscribed,
-      bounced,
-      invalid,
-      risky,
-      verifiedValid
-    ] = await Promise.all([
-      Contact.countDocuments(baseQuery),
-      Contact.countDocuments({ ...baseQuery, isUnsubscribed: true }),
-      Contact.countDocuments({ ...baseQuery, isBounced: true, isUnsubscribed: false }),
-      Contact.countDocuments({ ...baseQuery, verificationStatus: 'Invalid', isUnsubscribed: false, isBounced: false }),
-      Contact.countDocuments({ ...baseQuery, verificationStatus: 'Risky', isUnsubscribed: false, isBounced: false }),
-      Contact.countDocuments({ ...baseQuery, verificationStatus: 'Valid', isUnsubscribed: false, isBounced: false })
-    ]);
-
-    const eligible = await Contact.countDocuments({
-      ...baseQuery,
-      isUnsubscribed: false,
-      isBounced: false,
-      verificationStatus: { $nin: ['Invalid', 'Risky'] }
-    });
+    const [total, unsubscribed, bounced, blocked, invalid, risky, verifiedValid, eligible] =
+      await Promise.all([
+        Contact.countDocuments(baseQuery),
+        Contact.countDocuments({ ...baseQuery, isUnsubscribed: true }),
+        Contact.countDocuments({ ...baseQuery, isBounced: true, isUnsubscribed: false }),
+        Contact.countDocuments({ ...baseQuery, isBlocked: true, isUnsubscribed: false, isBounced: false }),
+        Contact.countDocuments({ ...baseQuery, verificationStatus: 'Invalid', isUnsubscribed: false, isBounced: false }),
+        Contact.countDocuments({ ...baseQuery, verificationStatus: 'Risky', isUnsubscribed: false, isBounced: false }),
+        Contact.countDocuments({ ...baseQuery, verificationStatus: 'Valid', isUnsubscribed: false, isBounced: false }),
+        Contact.countDocuments({
+          ...baseQuery,
+          isUnsubscribed: false,
+          isBounced: false,
+          isBlocked: { $ne: true },
+          verificationStatus: { $nin: ['Invalid', 'Risky'] }
+        })
+      ]);
 
     return res.json({
       total,
@@ -158,38 +277,60 @@ export const getAudienceSummary = async (req, res) => {
       excluded: {
         unsubscribed,
         bounced,
+        blocked,
         invalid,
         risky
       }
     });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to load audience summary.') });
   }
 };
 
 export const sendCampaign = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
 
-    const result = await dispatchCampaign(campaign._id);
+    if (campaign.status === 'processing' || campaign.status === 'sending') {
+      return res.status(409).json({ message: 'Campaign is already processing.' });
+    }
+
+    const result = await dispatchCampaign(campaign._id, { allowedFromStatuses: ['draft', 'scheduled', 'paused', 'failed'] });
     return res.json({
-      message: 'Campaign dispatched to queue worker.',
-      dispatched: result.dispatched
+      message: result.message || 'Campaign dispatched to queue worker.',
+      dispatched: result.dispatched,
+      queuedMode: result.queuedMode
     });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    const statusCode = err.statusCode || 500;
+    return res.status(statusCode).json({ message: err.message || 'Failed to dispatch campaign.' });
   }
 };
 
 export const scheduleCampaign = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const { scheduledAt, timezone } = req.body;
+    const parsed = new Date(scheduledAt);
+    if (!scheduledAt || Number.isNaN(parsed.getTime())) {
+      return res.status(400).json({ message: 'Valid scheduledAt date/time is required.' });
+    }
+
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
 
-    campaign.scheduledAt = new Date(scheduledAt);
-    campaign.timezone = timezone || 'UTC';
+    if (campaign.status === 'processing' || campaign.status === 'completed') {
+      return res.status(409).json({ message: `Cannot schedule a campaign that is already ${campaign.status}.` });
+    }
+
+    campaign.scheduledAt = parsed;
+    campaign.timezone = timezone ? String(timezone).trim() : 'UTC';
     campaign.status = 'scheduled';
     await campaign.save();
 
@@ -197,41 +338,53 @@ export const scheduleCampaign = async (req, res) => {
       { campaignId: campaign._id },
       {
         userId: req.user._id,
-        scheduledAt: new Date(scheduledAt),
-        timezone: timezone || 'UTC',
-        status: 'pending'
+        campaignId: campaign._id,
+        scheduledAt: parsed,
+        timezone: campaign.timezone,
+        status: 'pending',
+        errorMessage: ''
       },
       { upsert: true }
     );
 
     return res.json({ message: 'Campaign scheduled successfully', campaign });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to schedule campaign.') });
   }
 };
 
 export const cancelSchedule = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
+
+    if (campaign.status === 'completed') {
+      return res.status(409).json({ message: 'Completed campaigns cannot be cancelled.' });
+    }
 
     campaign.status = 'draft';
     campaign.scheduledAt = undefined;
     await campaign.save();
 
-    await ScheduledJob.findOneAndUpdate(
-      { campaignId: campaign._id, status: 'pending' },
+    await ScheduledJob.updateMany(
+      { campaignId: campaign._id, userId: req.user._id, status: { $in: ['pending', 'processing'] } },
       { status: 'cancelled' }
     );
 
     return res.json({ message: 'Schedule cancelled. Campaign reverted to draft.' });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to cancel scheduled campaign.') });
   }
 };
 
 export const pauseCampaign = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
 
@@ -239,40 +392,73 @@ export const pauseCampaign = async (req, res) => {
     await campaign.save();
     return res.json({ message: 'Campaign sending paused.' });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to pause campaign.') });
   }
 };
 
 export const resumeCampaign = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
 
-    await dispatchCampaign(campaign._id);
-    return res.json({ message: 'Campaign delivery resumed.' });
+    if (campaign.status !== 'paused' && campaign.status !== 'failed') {
+      return res.status(409).json({ message: `Campaign is currently ${campaign.status}.` });
+    }
+
+    const result = await dispatchCampaign(campaign._id, { allowedFromStatuses: ['paused', 'failed'] });
+    return res.json({ message: 'Campaign delivery resumed.', dispatched: result.dispatched });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    const statusCode = err.statusCode || 500;
+    return res.status(statusCode).json({ message: err.message || 'Failed to resume campaign.' });
   }
 };
 
 export const sendTestEmail = async (req, res) => {
   try {
-    const { campaign, campaignId, testRecipient } = req.body;
-    let target = campaign;
+    const { campaign, campaignId, testRecipient } = req.body || {};
 
-    if (!target && campaignId) {
-      target = await Campaign.findById(campaignId);
+    if (!testRecipient || !isValidEmail(testRecipient)) {
+      return res.status(400).json({ message: 'Please provide a valid test recipient email address.' });
     }
 
-    if (!target) {
-      return res.status(400).json({ message: 'Campaign details required for test send.' });
+    let target = null;
+    if (campaignId) {
+      if (!isValidObjectId(campaignId)) {
+        return res.status(400).json({ message: 'Invalid campaign ID.' });
+      }
+      target = await Campaign.findOne({ _id: campaignId, userId: req.user._id });
+      if (!target) {
+        return res.status(404).json({ message: 'Campaign not found.' });
+      }
+    } else if (campaign && typeof campaign === 'object') {
+      target = campaign;
     }
 
+    if (!target || !target.subject || !target.body) {
+      return res.status(400).json({ message: 'Campaign subject and body are required for test send.' });
+    }
+
+    const user = await User.findById(req.user._id).select('+smtpSettings.pass +brevoApiKey');
+    const smtpSettings = user ? user.getDecryptedSmtpSettings() : {};
+
+    const cleanSenderEmail =
+      smtpSettings.fromEmail ||
+      (isValidEmail(target.senderEmail) ? sanitizeHeaderValue(target.senderEmail) : '') ||
+      user?.email;
+
+    if (!cleanSenderEmail) {
+      return res.status(400).json({ message: 'Configured sender email is required.' });
+    }
+
+    const senderName = sanitizeHeaderValue(target.senderName || smtpSettings.fromName || user?.name || 'MailFlow');
     const sampleContact = {
       firstName: 'Arun',
       lastName: 'Patel',
       companyName: 'ABC Technologies',
-      email: testRecipient,
+      email: String(testRecipient).trim(),
       jobTitle: 'Senior Platform Engineer'
     };
 
@@ -280,12 +466,11 @@ export const sendTestEmail = async (req, res) => {
     const personalizedSubject = personalizeSubject({ subject: `[TEST] ${target.subject}`, contact: sampleContact });
     const personalizedBody = personalizeContent({ template: target.body, contact: sampleContact, baseUrl });
 
-    const smtpSettings = req.user?.smtpSettings || {};
-    const fromAddress = `"${target.senderName || 'MailFlow'}" <${target.senderEmail || 'test@mailflow.app'}>`;
+    const fromAddress = `"${senderName}" <${cleanSenderEmail}>`;
 
     const result = await emailService.sendEmail({
       from: fromAddress,
-      to: testRecipient,
+      to: String(testRecipient).trim(),
       subject: personalizedSubject,
       html: personalizedBody,
       smtpSettings
@@ -299,30 +484,48 @@ export const sendTestEmail = async (req, res) => {
 
 export const resendFailed = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid campaign ID.' });
+    }
     const campaign = await Campaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found' });
 
-    // Find only logs that failed (Duplicate send protection!)
-    const failedLogs = await EmailLog.find({
-      campaignId: campaign._id,
-      status: { $in: ['failed', 'bounced'] }
+    if (campaign.status === 'processing') {
+      return res.status(409).json({ message: 'Campaign is currently processing.' });
+    }
+
+    const resetResult = await EmailLog.updateMany(
+      {
+        campaignId: campaign._id,
+        userId: req.user._id,
+        status: { $in: ['failed', 'bounced'] },
+        isBlocked: { $ne: true }
+      },
+      {
+        $set: { status: 'queued', errorMessage: '' }
+      }
+    );
+
+    const resetCount = resetResult.modifiedCount || 0;
+    if (resetCount === 0) {
+      return res.json({ message: 'No retryable failed recipients found for this campaign.' });
+    }
+
+    await Campaign.findByIdAndUpdate(campaign._id, {
+      $set: { failedCount: Math.max(0, (campaign.failedCount || 0) - resetCount) }
     });
 
-    if (failedLogs.length === 0) {
-      return res.json({ message: 'No failed recipients found for this campaign.' });
-    }
+    const dispatchRes = await dispatchCampaign(campaign._id, {
+      allowedFromStatuses: ['draft', 'completed', 'failed', 'paused'],
+      onlyQueuedLogs: true
+    });
 
-    // Reset status to queued for retry
-    for (const log of failedLogs) {
-      log.status = 'queued';
-      log.errorMessage = '';
-      await log.save();
-    }
-
-    // Re-dispatch
-    await dispatchCampaign(campaign._id);
-    return res.json({ message: `Queued ${failedLogs.length} failed recipients for retry.` });
+    return res.json({
+      message: `Queued ${resetCount} failed recipients for retry.`,
+      dispatched: dispatchRes.dispatched
+    });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    const statusCode = err.statusCode || 500;
+    return res.status(statusCode).json({ message: err.message || 'Failed to resend failed recipients.' });
   }
 };

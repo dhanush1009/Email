@@ -46,5 +46,7 @@ const emailTemplateSchema = new mongoose.Schema(
 );
 
 emailTemplateSchema.index({ userId: 1, category: 1 });
+emailTemplateSchema.index({ userId: 1, createdAt: -1 });
+emailTemplateSchema.index({ isDefault: 1, createdAt: -1 });
 
 export default mongoose.model('EmailTemplate', emailTemplateSchema);

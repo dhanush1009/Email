@@ -178,6 +178,13 @@ const campaignSchema = new mongoose.Schema(
     followUpSentCount: {
       type: Number,
       default: 0
+    },
+    dispatchLockId: {
+      type: String,
+      default: ''
+    },
+    lastDispatchAt: {
+      type: Date
     }
   },
   {
@@ -186,6 +193,7 @@ const campaignSchema = new mongoose.Schema(
 );
 
 campaignSchema.index({ userId: 1, status: 1 });
+campaignSchema.index({ userId: 1, createdAt: -1 });
 campaignSchema.index({ status: 1, scheduledAt: 1 });
 campaignSchema.index({ 'followUpConfig.enabled': 1 });
 

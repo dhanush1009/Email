@@ -263,14 +263,18 @@ const EmailVerificationPage = () => {
   };
 
   // Download Report
-  const handleDownloadReport = (format = 'xlsx') => {
+  const handleDownloadReport = async (format = 'xlsx') => {
     if (!results || results.length === 0) {
       error('No verification results available to download.');
       return;
     }
     const cleanFilename = (file?.name || 'Email_Verification_Report').replace(/\.[^/.]+$/, '');
-    verificationService.downloadReport(results, format, `${cleanFilename}_Verified`);
-    success(`Downloaded verification report (${format.toUpperCase()})`);
+    try {
+      await verificationService.downloadReport(results, format, `${cleanFilename}_Verified`);
+      success(`Downloaded verification report (${format.toUpperCase()})`);
+    } catch (err) {
+      error(err.message || 'Failed to download verification report.');
+    }
   };
 
   // Confirm Import

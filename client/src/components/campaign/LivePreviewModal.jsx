@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import Modal from '../common/Modal';
 import { Smartphone, Monitor, UserCheck, Eye, Sparkles } from 'lucide-react';
 import { replaceVariables } from '../../utils/personalization';
+import { sanitizeHtml } from '../../utils/sanitizeHtml';
 
 /**
  * Live Preview Modal with Desktop and Mobile views
@@ -46,13 +47,15 @@ const LivePreviewModal = ({ isOpen, onClose, campaign, contacts = [] }) => {
   const currentContact = previewContacts[selectedContactIndex] || previewContacts[0];
 
   const fallbackGlobals = {
-    senderName: campaign?.senderName || 'Befhue Company',
-    senderEmail: campaign?.senderEmail || 'sdhanush1009@gmail.com'
+    senderName: campaign?.senderName || 'MailFlow Team',
+    senderEmail: campaign?.senderEmail || 'notifications@mailflow.app'
   };
 
   const renderedSubject = replaceVariables(campaign?.subject || '', currentContact, fallbackGlobals);
-  const renderedBody = replaceVariables(campaign?.body || '', currentContact, fallbackGlobals);
-  const isHtml = /<[a-z][\s\S]*>/i.test(renderedBody || '');
+  const rawBody = campaign?.body || '';
+  const isHtml = /<\/?(?:p|div|span|br|a|img|table|tr|td|th|h[1-6]|ul|ol|li|strong|em|html|body)\b[^>]*>/i.test(rawBody);
+  const renderedBody = replaceVariables(rawBody, currentContact, fallbackGlobals, { escapeValues: isHtml });
+  const sanitizedRenderedBody = isHtml ? sanitizeHtml(renderedBody) : renderedBody;
 
   return (
     <Modal
@@ -145,7 +148,7 @@ const LivePreviewModal = ({ isOpen, onClose, campaign, contacts = [] }) => {
               {isHtml ? (
                 <div
                   className="p-5 overflow-auto max-h-[550px]"
-                  dangerouslySetInnerHTML={{ __html: renderedBody || '<p style="color:#94a3b8">Email content will appear here...</p>' }}
+                  dangerouslySetInnerHTML={{ __html: sanitizedRenderedBody || '<p style="color:#94a3b8">Email content will appear here...</p>' }}
                 />
               ) : (
                 <div className="p-6 font-sans text-slate-800 text-[15px] leading-relaxed whitespace-pre-wrap max-h-[550px] overflow-auto">

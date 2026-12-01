@@ -109,14 +109,14 @@ Warmly,
 
     for (const t of videoTemplates) {
       await EmailTemplate.findOneAndUpdate(
-        { name: t.name },
-        { $set: t },
+        { name: t.name, isDefault: true, userId: null },
+        { $set: { ...t, userId: null, isDefault: true } },
         { upsert: true }
       );
     }
 
-    const templateCount = await EmailTemplate.countDocuments();
-    if (templateCount <= videoTemplates.length) {
+    const defaultTemplateCount = await EmailTemplate.countDocuments({ isDefault: true, userId: null });
+    if (defaultTemplateCount <= videoTemplates.length) {
       const templates = [
         {
           name: 'Welcome & Onboarding',
@@ -145,7 +145,11 @@ Warm regards,
       ];
 
       for (const t of templates) {
-        await EmailTemplate.findOneAndUpdate({ name: t.name }, { $set: t }, { upsert: true });
+        await EmailTemplate.findOneAndUpdate(
+          { name: t.name, isDefault: true, userId: null },
+          { $set: { ...t, userId: null, isDefault: true } },
+          { upsert: true }
+        );
       }
     }
   } catch (err) {

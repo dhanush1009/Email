@@ -24,6 +24,7 @@ import {
 import { campaignService } from '../services/campaignService';
 import { replyService } from '../services/replyService';
 import { useNotification } from '../context/NotificationContext';
+import { replaceVariables } from '../utils/personalization';
 
 const DEFAULT_SEQUENCES = [
   {
@@ -73,7 +74,7 @@ const FollowUpAutomationPage = () => {
         loadCampaignConfig(list[0]);
       }
     } catch (err) {
-      console.error('Failed to load campaigns for follow-up config:', err);
+      error(err.response?.data?.message || 'Failed to load campaigns for follow-up configuration.');
     } finally {
       setLoading(false);
     }
@@ -140,11 +141,12 @@ const FollowUpAutomationPage = () => {
   const handleTriggerFollowUps = async () => {
     try {
       setTriggering(true);
-      info('Running due follow-up checks across all eligible recipients...');
+      info('Running due follow-up checks across your active campaigns...');
       const res = await replyService.triggerFollowUpRun();
-      success(`Checked follow-up queues: ${res.sentCount || 0} follow-up email(s) dispatched!`);
+      const sentCount = res.result?.sent ?? res.sentCount ?? 0;
+      success(`Checked follow-up queues: ${sentCount} follow-up email(s) dispatched!`);
     } catch (err) {
-      error('Failed to execute follow-up runner.');
+      error(err.response?.data?.message || 'Failed to execute follow-up runner.');
     } finally {
       setTriggering(false);
     }
@@ -485,8 +487,17 @@ const FollowUpAutomationPage = () => {
                       <span className="text-xs font-bold text-slate-900">
                         Follow-up #{seq.stepNumber || index + 1}
                       </span>
-                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200 font-medium">
-                        Delay: {seq.delayHours || 48} Hours (2 Days)
+                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200 font-medium inline-flex items-center gap-1">
+                        Delay:
+                        <input
+                          type="number"
+                          min="1"
+                          max="720"
+                          value={seq.delayHours || 48}
+                          onChange={(e) => handleUpdateStep(index, 'delayHours', Math.max(1, Math.min(720, Number(e.target.value) || 1)))}
+                          className="w-12 bg-white border border-amber-200 rounded px-1 py-0 text-center text-[11px] font-bold text-amber-800 focus:outline-none"
+                        />
+                        h
                       </span>
                     </div>
 
@@ -594,27 +605,38 @@ const FollowUpAutomationPage = () => {
             </div>
 
             <div className="p-5 space-y-4">
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
-                <div>
-                  <span className="text-slate-400 font-semibold">Subject: </span>
-                  <span className="font-bold text-slate-800">
-                    {previewStep.subject
-                      ?.replace(/\{\{originalSubject\}\}/g, 'Exclusive Partnership Invitation')
-                      ?.replace(/\{\{companyName\}\}/g, 'Acme Global')}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 font-semibold">To: </span>
-                  <span className="font-medium text-slate-700">Arun Sharma &lt;arun@acmeglobal.com&gt;</span>
-                </div>
-              </div>
+              {(() => {
+                const sampleContact = {
+                  firstName: 'Arun',
+                  lastName: 'Sharma',
+                  companyName: 'Acme Global',
+                  email: 'arun@acmeglobal.com'
+                };
+                const globals = {
+                  originalSubject: 'Exclusive Partnership Invitation',
+                  senderName: 'MailFlow Team'
+                };
+                const subj = replaceVariables(previewStep.subject || '', sampleContact, globals);
+                const bod = replaceVariables(previewStep.body || '', sampleContact, globals);
+                return (
+                  <>
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
+                      <div>
+                        <span className="text-slate-400 font-semibold">Subject: </span>
+                        <span className="font-bold text-slate-800">{subj}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 font-semibold">To: </span>
+                        <span className="font-medium text-slate-700">Arun Sharma &lt;arun@acmeglobal.com&gt;</span>
+                      </div>
+                    </div>
 
-              <div className="p-4 rounded-xl border border-slate-200 bg-white min-h-[140px] text-xs font-sans text-slate-800 whitespace-pre-wrap leading-relaxed">
-                {previewStep.body
-                  ?.replace(/\{\{firstName\}\}/g, 'Arun')
-                  ?.replace(/\{\{companyName\}\}/g, 'Acme Global')
-                  ?.replace(/\{\{senderName\}\}/g, 'MailFlow Team')}
-              </div>
+                    <div className="p-4 rounded-xl border border-slate-200 bg-white min-h-[140px] text-xs font-sans text-slate-800 whitespace-pre-wrap leading-relaxed">
+                      {bod}
+                    </div>
+                  </>
+                );
+              })()}
 
               <div className="flex justify-end">
                 <button

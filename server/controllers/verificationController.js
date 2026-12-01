@@ -1,12 +1,12 @@
 import { emailVerificationService } from '../services/emailVerificationService.js';
 import { excelExtractorService } from '../services/excelExtractorService.js';
+import { domainHealthService } from '../services/domainHealthService.js';
 import Contact from '../models/Contact.js';
 import ContactGroup from '../models/ContactGroup.js';
+import ImportBatch from '../models/ImportBatch.js';
+import { isValidObjectId, isValidEmail } from '../utils/validators.js';
+import { generateSecureToken, safeErrorMessage } from '../utils/crypto.js';
 
-/**
- * 1. Upload & Analyze File (Verify DNS/MX, syntax, disposable, role-based, spam risk)
- * Crucial Rule: Does NOT save contacts to database!
- */
 export const analyzeAndVerifyFile = async (req, res) => {
   try {
     if (!req.file) {
@@ -23,7 +23,6 @@ export const analyzeAndVerifyFile = async (req, res) => {
       return res.status(400).json({ message: 'The uploaded file appears to be empty or contains no records.' });
     }
 
-    // Run batch verification pipeline
     const verification = await emailVerificationService.verifyBatch({
       rawContacts,
       userId: req.user._id
@@ -38,97 +37,75 @@ export const analyzeAndVerifyFile = async (req, res) => {
       results: verification.results
     });
   } catch (err) {
-    console.error('[VerificationController Error] analyzeAndVerifyFile:', err);
-    return res.status(500).json({ message: err.message || 'Error processing email verification.' });
+    console.error('[VerificationController Error] analyzeAndVerifyFile:', err.message);
+    return res.status(400).json({ message: err.message || 'Error processing email verification.' });
   }
 };
 
-/**
- * 2. Confirm & Import Approved Contacts
- * Enforces strict import rules:
- * - Valid: Imported
- * - Invalid: Strictly blocked
- * - Duplicate: Excluded
- * - Risky: Excluded unless explicitly reviewed/unlocked
- * - Role-Based: Excluded unless explicitly approved
- */
 export const confirmVerifiedImport = async (req, res) => {
   try {
-    const { contacts, group = '', category = '', filename = 'Verified Import', includeRoleBased = false, includeRisky = false } = req.body;
+    const { contacts, group = '', category = '', filename = 'Verified Import', includeRoleBased = false, includeRisky = false } =
+      req.body;
 
     if (!Array.isArray(contacts) || contacts.length === 0) {
       return res.status(400).json({ message: 'No contacts selected for import.' });
     }
 
     const userId = req.user._id;
-    const batchId = `verify-import-${Date.now()}`;
+    const batchId = `verify-import-${Date.now()}-${generateSecureToken(4)}`;
     let importedCount = 0;
     let skippedCount = 0;
+    let duplicateCount = 0;
+    let invalidCount = 0;
     const skippedDetails = [];
 
-    // Ensure group exists if specified
-    if (group && typeof group === 'string' && group.trim()) {
-      await ContactGroup.findOneAndUpdate(
-        { userId, name: group.trim() },
-        { userId, name: group.trim() },
-        { upsert: true }
-      );
-    }
+    const trimmedGroup = typeof group === 'string' ? group.trim() : '';
+    const trimmedCategory = typeof category === 'string' && category.trim() ? category.trim() : trimmedGroup || 'General';
 
-    // Existing database emails
     const existingDb = await Contact.find({ userId }).select('email').lean();
     const existingEmailSet = new Set(existingDb.map((c) => c.email.toLowerCase().trim()));
 
     for (const item of contacts) {
       const email = String(item.email || '').toLowerCase().trim();
-      if (!email) {
+      if (!email || !isValidEmail(email)) {
+        invalidCount++;
         skippedCount++;
+        skippedDetails.push({ email: email || '(empty)', reason: 'Invalid email syntax' });
         continue;
       }
 
-      // Rule: Never import Invalid emails
       if (item.status === 'Invalid') {
+        invalidCount++;
         skippedCount++;
         skippedDetails.push({ email, reason: 'Invalid syntax or non-existent MX server' });
         continue;
       }
 
-      // Rule: Never import Duplicates
       if (existingEmailSet.has(email) || item.status === 'Duplicate') {
+        duplicateCount++;
         skippedCount++;
         skippedDetails.push({ email, reason: 'Duplicate in database or batch' });
         continue;
       }
 
-      // Rule: Role-Based requires approval
       if (item.status === 'Role-Based' && !includeRoleBased && !item.selected) {
         skippedCount++;
         skippedDetails.push({ email, reason: 'Role-based email not approved' });
         continue;
       }
 
-      // Rule: Risky requires explicit unlock
       if (item.status === 'Risky' && !includeRisky && !item.selected) {
         skippedCount++;
         skippedDetails.push({ email, reason: 'High-risk or disposable address excluded' });
         continue;
       }
 
-      // Rule: Catch-All requires explicit selection
-      if (item.status === 'Catch-All' && !item.selected) {
+      if ((item.status === 'Catch-All' || item.status === 'Unknown') && !item.selected) {
         skippedCount++;
-        skippedDetails.push({ email, reason: 'Catch-all domain address not explicitly selected' });
+        skippedDetails.push({ email, reason: `${item.status} address not explicitly selected` });
         continue;
       }
 
-      // Rule: Unknown requires explicit selection
-      if (item.status === 'Unknown' && !item.selected) {
-        skippedCount++;
-        skippedDetails.push({ email, reason: 'Unverified mailbox status not explicitly selected' });
-        continue;
-      }
-
-      // Split name if first/last not explicitly present
       let fName = item.firstName || '';
       let lName = item.lastName || '';
       if (!fName && item.name) {
@@ -137,6 +114,7 @@ export const confirmVerifiedImport = async (req, res) => {
         lName = parts.slice(1).join(' ') || '';
       }
 
+      const now = new Date();
       await Contact.create({
         userId,
         email,
@@ -144,13 +122,18 @@ export const confirmVerifiedImport = async (req, res) => {
         lastName: lName,
         company: item.company || '',
         companyName: item.company || '',
-        group: group ? group.trim() : (category ? category.trim() : ''),
-        category: category ? category.trim() : (group ? group.trim() : 'General'),
+        group: trimmedGroup || trimmedCategory,
+        category: trimmedCategory,
         importSourceFile: filename,
         importBatchId: batchId,
-        verificationStatus: item.status,
-        verificationReason: item.reason || '',
-        verifiedAt: new Date(),
+        unsubscribeToken: generateSecureToken(24),
+        verificationStatus: item.status || 'Unknown',
+        verificationReason: item.reason || item.verificationReason || '',
+        verifiedAt: item.verificationDate ? new Date(item.verificationDate) : now,
+        verificationDate: item.verificationDate ? new Date(item.verificationDate) : now,
+        verificationMethod: item.verificationMethod || 'dns_mx_smtp',
+        verificationConfidence: Number(item.verificationConfidence) || 0,
+        nextReverificationDate: item.nextReverificationDate ? new Date(item.nextReverificationDate) : null,
         syntaxStatus: item.syntax || 'valid',
         domainStatus: item.domain || 'valid',
         mxStatus: item.mx || 'valid',
@@ -160,29 +143,54 @@ export const confirmVerifiedImport = async (req, res) => {
         isDisposable: Boolean(item.isDisposable),
         isRoleBased: Boolean(item.isRoleBased),
         spamScore: Number(item.spamScore) || 0,
-        verificationProvider: item.verificationProvider || 'DNS Engine'
+        verificationProvider: item.verificationProvider || 'DNS Engine',
+        activityHistory: [{ action: 'verified_import', details: `Imported from ${filename}`, timestamp: now }]
       });
 
       existingEmailSet.add(email);
       importedCount++;
     }
 
+    if (trimmedGroup && importedCount > 0) {
+      const exactCount = await Contact.countDocuments({ userId, group: trimmedGroup });
+      await ContactGroup.findOneAndUpdate(
+        { userId, name: trimmedGroup },
+        { userId, name: trimmedGroup, contactCount: exactCount },
+        { upsert: true }
+      );
+    }
+
+    await ImportBatch.create({
+      userId,
+      batchId,
+      source: 'verification',
+      filename,
+      category: trimmedCategory,
+      group: trimmedGroup,
+      totalRows: contacts.length,
+      importedCount,
+      duplicateCount,
+      invalidCount,
+      skippedCount,
+      status: importedCount > 0 ? (skippedCount > 0 ? 'partial' : 'completed') : 'failed'
+    }).catch(() => {});
+
     return res.json({
       message: `Successfully imported ${importedCount} verified contact(s) into your audience!`,
       importedCount,
       skippedCount,
+      duplicateCount,
+      invalidCount,
       skippedDetails,
-      group: group ? group.trim() : 'General Audience'
+      batchId,
+      group: trimmedGroup || 'General Audience'
     });
   } catch (err) {
-    console.error('[VerificationController Error] confirmVerifiedImport:', err);
-    return res.status(500).json({ message: err.message || 'Failed to save verified contacts.' });
+    console.error('[VerificationController Error] confirmVerifiedImport:', err.message);
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to save verified contacts.') });
   }
 };
 
-/**
- * 3. Generate & Download Verification Report
- */
 export const downloadVerificationReport = async (req, res) => {
   try {
     const { results, format = 'xlsx', filename = 'Email_Verification_Report' } = req.body;
@@ -198,17 +206,14 @@ export const downloadVerificationReport = async (req, res) => {
     });
 
     res.setHeader('Content-Type', report.contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${report.filename}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${report.filename.replace(/["\r\n]/g, '')}"`);
     return res.send(report.buffer);
   } catch (err) {
-    console.error('[VerificationController Error] downloadVerificationReport:', err);
+    console.error('[VerificationController Error] downloadVerificationReport:', err.message);
     return res.status(500).json({ message: 'Failed to generate verification report.' });
   }
 };
 
-/**
- * 4. Verify Single Email On-Demand
- */
 export const verifySingleEmail = async (req, res) => {
   try {
     const { email, name = '', company = '' } = req.body;
@@ -225,15 +230,15 @@ export const verifySingleEmail = async (req, res) => {
 
     return res.json(result);
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Verification check failed.') });
   }
 };
 
-/**
- * 5. Reverify Existing Contact in Database
- */
 export const reverifyContact = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.contactId)) {
+      return res.status(400).json({ message: 'Invalid contact ID.' });
+    }
     const contact = await Contact.findOne({ _id: req.params.contactId, userId: req.user._id });
     if (!contact) return res.status(404).json({ message: 'Contact not found' });
 
@@ -244,9 +249,14 @@ export const reverifyContact = async (req, res) => {
       userId: req.user._id
     });
 
+    const now = new Date();
     contact.verificationStatus = result.status;
     contact.verificationReason = result.reason;
-    contact.verifiedAt = new Date();
+    contact.verifiedAt = now;
+    contact.verificationDate = now;
+    contact.verificationMethod = result.verificationMethod || 'dns_mx_smtp';
+    contact.verificationConfidence = result.verificationConfidence || 0;
+    contact.nextReverificationDate = result.nextReverificationDate ? new Date(result.nextReverificationDate) : null;
     contact.syntaxStatus = result.syntax || 'valid';
     contact.domainStatus = result.domain || 'valid';
     contact.mxStatus = result.mx || 'valid';
@@ -255,16 +265,28 @@ export const reverifyContact = async (req, res) => {
     contact.mxHost = result.mxHost || '';
     contact.isDisposable = Boolean(result.isDisposable);
     contact.isRoleBased = Boolean(result.isRoleBased);
-    contact.spamScore = Number(result.spamScore) || 0;
     contact.verificationProvider = result.verificationProvider || 'DNS Engine';
-    await contact.save();
 
-    return res.json({
-      message: `Contact verification completed: ${result.status}`,
-      contact,
-      result
-    });
+    if (!Array.isArray(contact.activityHistory)) contact.activityHistory = [];
+    contact.activityHistory = [
+      ...contact.activityHistory.slice(-20),
+      { action: 'reverified', details: `${result.status} (${result.verificationProvider})`, timestamp: now }
+    ];
+
+    await contact.save();
+    return res.json({ message: `Verification updated: ${result.status}`, contact });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to reverify contact.') });
+  }
+};
+
+export const checkDomainHealth = async (req, res) => {
+  try {
+    const domain = req.query.domain || req.user?.smtpSettings?.fromEmail || req.user?.email || '';
+    const selector = req.query.dkimSelector || '';
+    const health = await domainHealthService.checkDomainHealth(domain, selector);
+    return res.json(health);
+  } catch (err) {
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to check domain health.') });
   }
 };

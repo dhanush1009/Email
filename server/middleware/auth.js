@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
+import { getJwtSecret } from '../utils/crypto.js';
 
 export const authenticateJWT = async (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -11,8 +12,8 @@ export const authenticateJWT = async (req, res, next) => {
   const token = authHeader.split(' ')[1];
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'mailflow_secret_key_2026_production');
-    const user = await User.findById(decoded.id).select('-password');
+    const decoded = jwt.verify(token, getJwtSecret());
+    const user = await User.findById(decoded.id);
 
     if (!user) {
       return res.status(401).json({ message: 'User belonging to this token no longer exists.' });

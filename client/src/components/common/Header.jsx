@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 import { notificationService } from '../../services/notificationService';
+import { analyticsService } from '../../services/analyticsService';
+import { API_BASE_URL } from '../../services/api';
 import {
   Menu,
   Bell,
@@ -28,6 +30,7 @@ const Header = ({ setIsMobileOpen }) => {
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
+  const [systemHealth, setSystemHealth] = useState(null);
   const eventSourceRef = useRef(null);
   const navigate = useNavigate();
 
@@ -80,9 +83,12 @@ const Header = ({ setIsMobileOpen }) => {
   const handleDeleteNotification = async (id, e) => {
     e?.stopPropagation();
     try {
+      const target = notifications.find((n) => n._id === id);
       await notificationService.deleteNotification(id);
       setNotifications((prev) => prev.filter((n) => n._id !== id));
-      setUnreadCount((prev) => Math.max(0, prev - 1));
+      if (target && !target.isRead) {
+        setUnreadCount((prev) => Math.max(0, prev - 1));
+      }
     } catch (err) {
       toastError('Failed to delete notification.');
     }
@@ -102,75 +108,86 @@ const Header = ({ setIsMobileOpen }) => {
     }
   };
 
-  // Initialize Real-time Server-Sent Events (SSE) + Polling Fallback
+  // Initialize Real-time Server-Sent Events (SSE using single-use ticket) + Health Check + Polling Fallback
   useEffect(() => {
-    fetchNotifications();
-
-    const currentToken = token || localStorage.getItem('mailflow_token') || '';
-    const sseUrl = `/api/notifications/stream?token=${encodeURIComponent(currentToken)}`;
-
+    if (!token) return;
+    let isMounted = true;
     let es;
-    try {
-      es = new EventSource(sseUrl);
-      eventSourceRef.current = es;
 
-      es.onmessage = (event) => {
-        try {
-          const payload = JSON.parse(event.data);
+    const loadHealth = async () => {
+      try {
+        const h = await analyticsService.getSystemHealth();
+        if (isMounted) setSystemHealth(h);
+      } catch {}
+    };
 
-          if (payload.type === 'email_blocked') {
-            const notif = payload.notification;
+    const connectSse = async () => {
+      try {
+        const ticket = await notificationService.getSseTicket();
+        if (!isMounted || !ticket) return;
+        const base = String(API_BASE_URL || '/api').replace(/\/+$/, '');
+        const sseUrl = `${base}/notifications/stream?ticket=${encodeURIComponent(ticket)}`;
 
-            // SUDDEN NOTIFICATION TOAST: Alert user immediately on their screen!
-            toastError(
-              `🚨 EMAIL BLOCKED: ${notif.recipientEmail} was blocked (${notif.reason || 'SMTP 550'}). Other emails in campaign are continuing to send!`,
-              8000
-            );
+        es = new EventSource(sseUrl);
+        eventSourceRef.current = es;
 
-            // Update badge & prepend to notifications list
-            setUnreadCount((c) => c + 1);
-            setNotifications((prev) => [
-              {
-                _id: notif._id || Date.now().toString(),
-                title: notif.title,
-                message: notif.message,
-                type: 'email_blocked',
-                severity: 'error',
-                recipientEmail: notif.recipientEmail,
-                campaignName: notif.campaignName,
-                isRead: false,
-                metadata: {
-                  reason: notif.reason,
+        es.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+
+            if (payload.type === 'email_blocked') {
+              const notif = payload.notification;
+
+              toastError(
+                `EMAIL BLOCKED: ${notif.recipientEmail} was blocked (${notif.reason || 'SMTP 550'}). Other emails continue sending.`,
+                8000
+              );
+
+              setUnreadCount((c) => c + 1);
+              setNotifications((prev) => [
+                {
+                  _id: notif._id || Date.now().toString(),
+                  title: notif.title,
+                  message: notif.message,
+                  type: 'email_blocked',
+                  severity: 'error',
                   recipientEmail: notif.recipientEmail,
-                  campaignName: notif.campaignName
+                  campaignName: notif.campaignName,
+                  isRead: false,
+                  metadata: {
+                    reason: notif.reason,
+                    recipientEmail: notif.recipientEmail,
+                    campaignName: notif.campaignName
+                  },
+                  createdAt: notif.createdAt || new Date()
                 },
-                createdAt: notif.createdAt || new Date()
-              },
-              ...prev
-            ]);
-          }
-        } catch (err) {
-          // ignore stream parse errors
-        }
-      };
+                ...prev
+              ]);
+            }
+          } catch {}
+        };
+      } catch (err) {
+        console.warn('[SSE] Stream initialization warning:', err.message);
+      }
+    };
 
-      es.onerror = () => {
-        // EventSource will automatically retry connecting
-      };
-    } catch (err) {
-      console.warn('[SSE] EventSource unavailable:', err.message);
-    }
+    fetchNotifications();
+    loadHealth();
+    connectSse();
 
-    // Secondary fallback poller every 10 seconds
     const interval = setInterval(async () => {
       try {
         const count = await notificationService.getUnreadCount();
-        setUnreadCount(count);
+        if (isMounted) setUnreadCount(count);
       } catch {}
-    }, 10000);
+    }, 15000);
+
+    const healthInterval = setInterval(loadHealth, 60000);
 
     return () => {
+      isMounted = false;
       clearInterval(interval);
+      clearInterval(healthInterval);
       if (es) es.close();
     };
   }, [token]);
@@ -199,11 +216,40 @@ const Header = ({ setIsMobileOpen }) => {
 
       {/* Right: Quick Actions & Profile Dropdown */}
       <div className="flex items-center gap-2 sm:gap-3">
-        {/* Deliverability Badge */}
-        <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-medium">
-          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          <span>SMTP Engine Ready</span>
-        </div>
+        {/* Live Engine & Queue Health Badge (derived from /api/health, never hardcoded) */}
+        {(() => {
+          const isDegraded = systemHealth?.status === 'degraded' || systemHealth?.redis?.connected === false;
+          const smtpMissing = systemHealth && !systemHealth.smtp?.configured && !user?.smtpSettings?.user;
+          if (isDegraded) {
+            return (
+              <div
+                className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium"
+                title={systemHealth?.redis?.mode === 'degraded-paused' ? 'Redis disconnected: dispatches paused in production' : 'Queue running in local fallback mode (Redis offline)'}
+              >
+                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+                <span>{systemHealth?.redis?.mode === 'degraded-paused' ? 'Redis Disconnected' : 'Queue Local Mode'}</span>
+              </div>
+            );
+          }
+          if (smtpMissing) {
+            return (
+              <button
+                type="button"
+                onClick={() => navigate('/settings')}
+                className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-xs font-medium hover:bg-rose-100"
+              >
+                <span className="w-2 h-2 rounded-full bg-rose-500"></span>
+                <span>SMTP Not Configured</span>
+              </button>
+            );
+          }
+          return (
+            <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-medium">
+              <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+              <span>{systemHealth ? 'Engine Healthy' : 'Checking Engine...'}</span>
+            </div>
+          );
+        })()}
 
         {/* Notifications Button & Dropdown Center */}
         <div className="relative">

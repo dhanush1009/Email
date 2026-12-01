@@ -1,9 +1,11 @@
 import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
 import { emailService } from '../services/emailService.js';
+import { getJwtSecret, safeErrorMessage } from '../utils/crypto.js';
+import { isValidEmail, hasCRLF, sanitizeHeaderValue } from '../utils/validators.js';
 
 const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET || 'mailflow_secret_key_2026_production', {
+  return jwt.sign({ id }, getJwtSecret(), {
     expiresIn: '30d'
   });
 };
@@ -12,38 +14,40 @@ export const register = async (req, res) => {
   try {
     const { name, email, password, company } = req.body;
 
-    if (!name || !email || !password) {
+    if (!name || !String(name).trim() || !email || !password) {
       return res.status(400).json({ message: 'Name, email, and password are required.' });
     }
 
-    const existing = await User.findOne({ email: email.toLowerCase() });
+    const cleanEmail = String(email).toLowerCase().trim();
+    if (!isValidEmail(cleanEmail)) {
+      return res.status(400).json({ message: 'Please provide a valid email address.' });
+    }
+
+    if (String(password).length < 8) {
+      return res.status(400).json({ message: 'Password must be at least 8 characters long.' });
+    }
+
+    const existing = await User.findOne({ email: cleanEmail });
     if (existing) {
       return res.status(400).json({ message: 'A user with this email address already exists.' });
     }
 
     const user = await User.create({
-      name,
-      email: email.toLowerCase(),
-      password,
-      company: company || ''
+      name: String(name).trim(),
+      email: cleanEmail,
+      password: String(password),
+      company: company ? String(company).trim() : ''
     });
 
     const token = generateToken(user._id);
 
     return res.status(201).json({
       token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        company: user.company,
-        role: user.role,
-        smtpSettings: user.smtpSettings
-      }
+      user: user.toSafeObject()
     });
   } catch (err) {
-    console.error('Register error:', err);
-    return res.status(500).json({ message: err.message || 'Server error during registration.' });
+    console.error('Register error:', err.message);
+    return res.status(500).json({ message: safeErrorMessage(err, 'Server error during registration.') });
   }
 };
 
@@ -55,20 +59,26 @@ export const login = async (req, res) => {
       return res.status(400).json({ message: 'Please provide both email and password.' });
     }
 
-    let user = await User.findOne({ email: email.toLowerCase() });
+    const cleanEmail = String(email).toLowerCase().trim();
+    let user = await User.findOne({ email: cleanEmail }).select('+password +smtpSettings.pass +imapSettings.pass +brevoApiKey');
 
-    // Auto-seed demo admin if not present and demo credentials entered
-    if (!user && email.toLowerCase() === 'demo@mailflow.app') {
+    // Only allow demo seeding in non-production environments with exact demo password
+    if (
+      !user &&
+      process.env.NODE_ENV !== 'production' &&
+      cleanEmail === 'demo@mailflow.app' &&
+      password === 'MailFlow2026!'
+    ) {
       user = await User.create({
         name: 'Demo Administrator',
         email: 'demo@mailflow.app',
-        password: password || 'MailFlow2026!',
+        password,
         company: 'MailFlow Technologies',
         role: 'admin'
       });
     }
 
-    if (!user || !(await user.comparePassword(password))) {
+    if (!user || !(await user.comparePassword(String(password)))) {
       return res.status(401).json({ message: 'Invalid credentials. Please check your email and password.' });
     }
 
@@ -76,69 +86,131 @@ export const login = async (req, res) => {
 
     return res.json({
       token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        company: user.company,
-        role: user.role,
-        smtpSettings: user.smtpSettings,
-        brevoApiKey: user.brevoApiKey
-      }
+      user: user.toSafeObject()
     });
   } catch (err) {
-    console.error('Login error:', err);
-    return res.status(500).json({ message: err.message || 'Server error during login.' });
+    console.error('Login error:', err.message);
+    return res.status(500).json({ message: safeErrorMessage(err, 'Server error during login.') });
   }
 };
 
 export const getMe = async (req, res) => {
   try {
-    const user = await User.findById(req.user._id).select('-password');
-    return res.json({ user });
+    const user = await User.findById(req.user._id).select('+smtpSettings.pass +imapSettings.pass +brevoApiKey');
+    if (!user) return res.status(404).json({ message: 'User not found.' });
+    return res.json({ user: user.toSafeObject() });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch user profile.') });
   }
 };
 
 export const updateProfile = async (req, res) => {
   try {
-    const { name, company, smtpSettings, brevoApiKey } = req.body;
-    const user = await User.findById(req.user._id);
+    const { name, company, smtpSettings, imapSettings, brevoApiKey, clearBrevoApiKey } = req.body;
+    const user = await User.findById(req.user._id).select('+smtpSettings.pass +imapSettings.pass +brevoApiKey');
+    if (!user) return res.status(404).json({ message: 'User not found.' });
 
-    if (name) user.name = name;
-    if (company !== undefined) user.company = company;
-    if (brevoApiKey !== undefined) user.brevoApiKey = brevoApiKey;
-    if (smtpSettings) {
-      user.smtpSettings = {
-        ...user.smtpSettings,
-        ...smtpSettings
+    if (name && String(name).trim()) user.name = String(name).trim();
+    if (company !== undefined) user.company = String(company || '').trim();
+
+    if (clearBrevoApiKey) {
+      user.brevoApiKey = '';
+    } else if (typeof brevoApiKey === 'string' && brevoApiKey.trim()) {
+      user.brevoApiKey = brevoApiKey.trim();
+    }
+
+    if (smtpSettings && typeof smtpSettings === 'object') {
+      if (smtpSettings.fromEmail && !isValidEmail(smtpSettings.fromEmail)) {
+        return res.status(400).json({ message: 'Invalid sender From Email address.' });
+      }
+      if (hasCRLF(smtpSettings.fromName) || hasCRLF(smtpSettings.fromEmail) || hasCRLF(smtpSettings.host)) {
+        return res.status(400).json({ message: 'Invalid characters in SMTP settings.' });
+      }
+
+      const nextPort = smtpSettings.port !== undefined ? Number(smtpSettings.port) : user.smtpSettings.port;
+      if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
+        return res.status(400).json({ message: 'SMTP port must be between 1 and 65535.' });
+      }
+
+      user.smtpSettings.host = smtpSettings.host !== undefined ? sanitizeHeaderValue(smtpSettings.host) : user.smtpSettings.host;
+      user.smtpSettings.port = nextPort;
+      user.smtpSettings.user = smtpSettings.user !== undefined ? String(smtpSettings.user).trim() : user.smtpSettings.user;
+      user.smtpSettings.fromEmail =
+        smtpSettings.fromEmail !== undefined ? sanitizeHeaderValue(smtpSettings.fromEmail) : user.smtpSettings.fromEmail;
+      user.smtpSettings.fromName =
+        smtpSettings.fromName !== undefined ? sanitizeHeaderValue(smtpSettings.fromName) : user.smtpSettings.fromName;
+
+      if (smtpSettings.dailyLimit !== undefined) {
+        user.smtpSettings.dailyLimit = Math.max(1, Math.min(10000, Number(smtpSettings.dailyLimit) || 400));
+      }
+      if (smtpSettings.hourlyLimit !== undefined) {
+        user.smtpSettings.hourlyLimit = Math.max(1, Math.min(2000, Number(smtpSettings.hourlyLimit) || 80));
+      }
+
+      // Preserve existing encrypted password unless explicitly provided
+      if (typeof smtpSettings.pass === 'string' && smtpSettings.pass.trim() !== '') {
+        user.smtpSettings.pass = smtpSettings.pass;
+      } else if (smtpSettings.clearPass) {
+        user.smtpSettings.pass = '';
+      }
+    }
+
+    if (imapSettings && typeof imapSettings === 'object') {
+      const nextImapPort = imapSettings.port !== undefined ? Number(imapSettings.port) : (user.imapSettings?.port || 993);
+      if (!Number.isInteger(nextImapPort) || nextImapPort < 1 || nextImapPort > 65535) {
+        return res.status(400).json({ message: 'IMAP port must be between 1 and 65535.' });
+      }
+      user.imapSettings = {
+        host: imapSettings.host !== undefined ? sanitizeHeaderValue(imapSettings.host) : (user.imapSettings?.host || ''),
+        port: nextImapPort,
+        user: imapSettings.user !== undefined ? String(imapSettings.user).trim() : (user.imapSettings?.user || ''),
+        pass:
+          typeof imapSettings.pass === 'string' && imapSettings.pass.trim() !== ''
+            ? imapSettings.pass
+            : (user.imapSettings?.pass || ''),
+        tls: imapSettings.tls !== undefined ? Boolean(imapSettings.tls) : (user.imapSettings?.tls !== false)
       };
     }
 
     await user.save();
 
     return res.json({
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        company: user.company,
-        role: user.role,
-        smtpSettings: user.smtpSettings,
-        brevoApiKey: user.brevoApiKey
-      }
+      user: user.toSafeObject()
     });
   } catch (err) {
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to update user profile.') });
   }
 };
 
 export const testSmtp = async (req, res) => {
   try {
-    const { host, port, user, pass } = req.body;
-    await emailService.verifyConnection({ host, port, user, pass });
-    return res.json({ message: 'SMTP connection verified successfully!' });
+    const { host, port, user: smtpUser, pass } = req.body || {};
+    const dbUser = await User.findById(req.user._id).select('+smtpSettings.pass');
+    const savedSmtp = dbUser ? dbUser.getDecryptedSmtpSettings() : {};
+
+    const finalHost = String(host || savedSmtp.host || '').trim();
+    const finalPort = Number(port || savedSmtp.port || 587);
+    const finalUser = String(smtpUser || savedSmtp.user || '').trim();
+    const finalPass = typeof pass === 'string' && pass.trim() !== '' ? pass : savedSmtp.pass;
+
+    if (!finalHost || !finalUser || !finalPass) {
+      return res.status(400).json({
+        message: 'SMTP host, username, and password/app-password are required to verify connection.'
+      });
+    }
+
+    if (!Number.isInteger(finalPort) || finalPort < 1 || finalPort > 65535) {
+      return res.status(400).json({ message: 'SMTP port must be a valid port number (1-65535).' });
+    }
+
+    await emailService.verifyConnection({
+      host: finalHost,
+      port: finalPort,
+      user: finalUser,
+      pass: finalPass
+    });
+
+    return res.json({ message: `SMTP connection verified successfully on ${finalHost}:${finalPort}!` });
   } catch (err) {
     return res.status(400).json({ message: `SMTP verification failed: ${err.message}` });
   }

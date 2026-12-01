@@ -24,6 +24,7 @@ import { contactService } from '../services/contactService';
 import { verificationService } from '../services/verificationService';
 import { useNotification } from '../context/NotificationContext';
 import { isValidEmail } from '../utils/validators';
+import { sanitizeSpreadsheetCell } from '../utils/sanitizeHtml';
 import * as XLSX from 'xlsx';
 
 const ContactsPage = () => {
@@ -299,14 +300,15 @@ const ContactsPage = () => {
       return;
     }
     const exportData = contacts.map((c) => ({
-      'First Name': c.firstName || '',
-      'Last Name': c.lastName || '',
-      'Email': c.email || '',
-      'Company': c.company || c.companyName || '',
-      'Job Title': c.jobTitle || '',
-      'Phone': c.phone || '',
-      'Group': c.group || '',
-      'Tags': Array.isArray(c.tags) ? c.tags.join(';') : '',
+      'First Name': sanitizeSpreadsheetCell(c.firstName || ''),
+      'Last Name': sanitizeSpreadsheetCell(c.lastName || ''),
+      'Email': sanitizeSpreadsheetCell(c.email || ''),
+      'Company': sanitizeSpreadsheetCell(c.company || c.companyName || ''),
+      'Job Title': sanitizeSpreadsheetCell(c.jobTitle || ''),
+      'Phone': sanitizeSpreadsheetCell(c.phone || ''),
+      'Category': sanitizeSpreadsheetCell(c.category || ''),
+      'Group': sanitizeSpreadsheetCell(c.group || ''),
+      'Tags': sanitizeSpreadsheetCell(Array.isArray(c.tags) ? c.tags.join(';') : ''),
       'Subscribed': c.isUnsubscribed ? 'No' : 'Yes'
     }));
 

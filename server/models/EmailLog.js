@@ -82,9 +82,22 @@ const emailLogSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['queued', 'sent', 'delivered', 'opened', 'clicked', 'failed', 'bounced', 'blocked'],
+      enum: ['queued', 'sending', 'sent', 'delivered', 'opened', 'clicked', 'failed', 'bounced', 'blocked'],
       default: 'queued',
       index: true
+    },
+    idempotencyKey: {
+      type: String,
+      index: true
+    },
+    ambiguousDelivery: {
+      type: Boolean,
+      default: false
+    },
+    errorClassification: {
+      type: String,
+      enum: ['none', 'transient', 'permanent'],
+      default: 'none'
     },
     isBlocked: {
       type: Boolean,
@@ -107,8 +120,40 @@ const emailLogSchema = new mongoose.Schema(
     openedAt: {
       type: Date
     },
+    firstOpenedAt: {
+      type: Date
+    },
+    lastOpenedAt: {
+      type: Date
+    },
+    openCount: {
+      type: Number,
+      default: 0
+    },
     clickedAt: {
       type: Date
+    },
+    firstClickedAt: {
+      type: Date
+    },
+    lastClickedAt: {
+      type: Date
+    },
+    clickCount: {
+      type: Number,
+      default: 0
+    },
+    trackingSource: {
+      type: String,
+      default: ''
+    },
+    isBotSuspected: {
+      type: Boolean,
+      default: false
+    },
+    botReason: {
+      type: String,
+      default: ''
     },
     errorMessage: {
       type: String,
@@ -150,6 +195,20 @@ const emailLogSchema = new mongoose.Schema(
       type: String,
       default: ''
     },
+    replyClassification: {
+      type: String,
+      enum: [
+        'Interested',
+        'Not Interested',
+        'Out of Office',
+        'Unsubscribe Request',
+        'Automatic Reply',
+        'Bounce',
+        'Unknown'
+      ],
+      default: 'Unknown'
+    },
+    processedInboundMessageIds: [String],
     isAutoReply: {
       type: Boolean,
       default: false // Set to true for out-of-office / automated responders
@@ -184,7 +243,15 @@ const emailLogSchema = new mongoose.Schema(
 
 emailLogSchema.index({ campaignId: 1, recipientEmail: 1 }, { unique: true });
 emailLogSchema.index({ campaignId: 1, status: 1 });
+emailLogSchema.index({ campaignId: 1, updatedAt: -1 });
+emailLogSchema.index({ userId: 1, updatedAt: -1 });
+emailLogSchema.index({ userId: 1, campaignId: 1, updatedAt: -1 });
+emailLogSchema.index({ userId: 1, createdAt: 1 });
 emailLogSchema.index({ userId: 1, replyStatus: 1 });
+emailLogSchema.index({ userId: 1, smtpMessageId: 1 });
+emailLogSchema.index({ userId: 1, recipientEmail: 1, replyStatus: 1, sentAt: -1 });
+emailLogSchema.index({ userId: 1, nextFollowUpDate: 1 });
+emailLogSchema.index({ userId: 1, followUpCount: 1 });
 emailLogSchema.index({ replyStatus: 1, nextFollowUpDate: 1 });
 
 export default mongoose.model('EmailLog', emailLogSchema);

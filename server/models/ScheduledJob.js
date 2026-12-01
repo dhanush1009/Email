@@ -32,6 +32,17 @@ const scheduledJobSchema = new mongoose.Schema(
     executedAt: {
       type: Date
     },
+    executionId: {
+      type: String,
+      default: ''
+    },
+    lockedAt: {
+      type: Date
+    },
+    lockedBy: {
+      type: String,
+      default: ''
+    },
     errorMessage: {
       type: String,
       default: ''
@@ -43,5 +54,6 @@ const scheduledJobSchema = new mongoose.Schema(
 );
 
 scheduledJobSchema.index({ status: 1, scheduledAt: 1 });
+scheduledJobSchema.index({ campaignId: 1, status: 1 });
 
 export default mongoose.model('ScheduledJob', scheduledJobSchema);

@@ -7,13 +7,14 @@ export const formatDate = (dateStr, options = {}) => {
   try {
     const d = new Date(dateStr);
     if (isNaN(d.getTime())) return '—';
+    const { includeTime, ...restOptions } = options;
     return d.toLocaleDateString('en-US', {
-      month: options.month || 'short',
-      day: options.day || 'numeric',
-      year: options.year || 'numeric',
-      hour: options.includeTime ? '2-digit' : undefined,
-      minute: options.includeTime ? '2-digit' : undefined,
-      ...options
+      month: restOptions.month || 'short',
+      day: restOptions.day || 'numeric',
+      year: restOptions.year || 'numeric',
+      hour: includeTime ? '2-digit' : undefined,
+      minute: includeTime ? '2-digit' : undefined,
+      ...restOptions
     });
   } catch {
     return '—';
@@ -24,8 +25,22 @@ export const formatRelativeTime = (dateStr) => {
   if (!dateStr) return '—';
   try {
     const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return '—';
     const now = new Date();
     const diffMs = now - d;
+
+    if (diffMs < 0) {
+      const aheadSec = Math.floor(Math.abs(diffMs) / 1000);
+      const aheadMin = Math.floor(aheadSec / 60);
+      const aheadHour = Math.floor(aheadMin / 60);
+      const aheadDay = Math.floor(aheadHour / 24);
+      if (aheadMin < 1) return 'In <1m';
+      if (aheadMin < 60) return `In ${aheadMin}m`;
+      if (aheadHour < 24) return `In ${aheadHour}h`;
+      if (aheadDay < 7) return `In ${aheadDay}d`;
+      return formatDate(dateStr);
+    }
+
     const diffSec = Math.floor(diffMs / 1000);
     const diffMin = Math.floor(diffSec / 60);
     const diffHour = Math.floor(diffMin / 60);
@@ -42,12 +57,13 @@ export const formatRelativeTime = (dateStr) => {
 };
 
 export const formatNumber = (num = 0) => {
-  return new Intl.NumberFormat('en-US').format(num || 0);
+  const n = Number(num);
+  return new Intl.NumberFormat('en-US').format(Number.isFinite(n) ? n : 0);
 };
 
 export const formatPercent = (rate = 0) => {
-  const clean = Number(rate) || 0;
-  return `${clean.toFixed(1)}%`;
+  const clean = Number(rate);
+  return `${(Number.isFinite(clean) ? clean : 0).toFixed(1)}%`;
 };
 
 export const getStatusBadgeClass = (status = '') => {

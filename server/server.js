@@ -18,7 +18,10 @@ import replyRoutes from './routes/replyRoutes.js';
 import smartImportRoutes from './routes/smartImportRoutes.js';
 import verificationRoutes from './routes/verificationRoutes.js';
 import notificationRoutes from './routes/notificationRoutes.js';
-import { initScheduler } from './jobs/cronScheduler.js';
+import mongoose from 'mongoose';
+import { initScheduler, getSchedulerHealthStatus } from './jobs/cronScheduler.js';
+import { getQueueHealthStatus, getRedisClient } from './jobs/emailQueue.js';
+import { emailService } from './services/emailService.js';
 import { seedInitialData } from './utils/seeder.js';
 
 
@@ -64,12 +67,35 @@ app.use('/api/verify', verificationRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api', trackingRoutes);
 
-// Health check endpoint
+// Health & Subsystem Readiness Endpoint (Safe: exposes no credentials or secrets)
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'healthy',
+  const queueStatus = getQueueHealthStatus();
+  const schedulerStatus = getSchedulerHealthStatus();
+  const smtpStatus = emailService.getSmtpHealthStatus();
+  const dbConnected = mongoose.connection.readyState === 1;
+  const degraded = !dbConnected || (process.env.NODE_ENV === 'production' && !queueStatus.redisConnected);
+
+  res.status(dbConnected ? 200 : 503).json({
+    status: degraded ? 'degraded' : 'healthy',
     timestamp: new Date().toISOString(),
-    service: 'MailFlow Email Automation API'
+    service: 'MailFlow Email Automation API',
+    database: {
+      connected: dbConnected
+    },
+    redis: {
+      connected: queueStatus.redisConnected,
+      mode: queueStatus.mode,
+      lastError: queueStatus.lastError ? 'Connection issue detected' : null
+    },
+    scheduler: {
+      lastTickAt: schedulerStatus.lastSchedulerTickAt,
+      overdueScheduledCount: schedulerStatus.overdueScheduledCount
+    },
+    smtp: {
+      configured: smtpStatus.configured,
+      provider: smtpStatus.provider,
+      circuitBreakerPaused: smtpStatus.circuitBreakerPaused
+    }
   });
 });
 
@@ -84,13 +110,20 @@ app.get('*', (req, res, next) => {
   res.sendFile(path.join(clientDistPath, 'index.html'));
 });
 
-// Error handling middleware
+// Error handling middleware (redacts stack in production)
 app.use((err, req, res, next) => {
-  console.error('[MailFlow Server Error]:', err.stack);
+  console.error('[MailFlow Server Error]:', err.message);
   res.status(err.status || 500).json({
-    message: err.message || 'An unexpected internal server error occurred.'
+    message:
+      process.env.NODE_ENV === 'production'
+        ? err.status && err.status < 500
+          ? err.message
+          : 'An unexpected internal server error occurred.'
+        : err.message || 'An unexpected internal server error occurred.'
   });
 });
+
+let httpServer = null;
 
 // Start Server & Connect Database
 const startServer = async () => {
@@ -98,13 +131,10 @@ const startServer = async () => {
     await connectDB();
     console.log('[MailFlow Server] Database connected successfully.');
 
-    // Seed default demo data (admin, prebuilt templates, sample contacts)
     await seedInitialData();
-
-    // Start automated scheduler watchdog
     initScheduler();
 
-    app.listen(PORT, () => {
+    httpServer = app.listen(PORT, () => {
       console.log(`[MailFlow Server] Server running on http://localhost:${PORT}`);
       console.log(`[MailFlow Client] Serving on http://localhost:5173 (dev) or http://localhost:${PORT} (prod)`);
     });
@@ -113,5 +143,26 @@ const startServer = async () => {
     process.exit(1);
   }
 };
+
+const gracefulShutdown = async (signal) => {
+  console.log(`[MailFlow Server] Received ${signal}. Closing server connections gracefully...`);
+  try {
+    emailService.closeAllPools();
+    const redis = getRedisClient();
+    if (redis) await redis.quit().catch(() => {});
+    if (httpServer) {
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
+    await mongoose.connection.close().catch(() => {});
+  } finally {
+    process.exit(0);
+  }
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('unhandledRejection', (reason) => {
+  console.error('[Unhandled Rejection]:', reason?.message || reason);
+});
 
 startServer();

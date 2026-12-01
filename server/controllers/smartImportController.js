@@ -1,4 +1,7 @@
 import { excelExtractorService } from '../services/excelExtractorService.js';
+import { safeErrorMessage } from '../utils/crypto.js';
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export const analyzeUpload = async (req, res) => {
   try {
@@ -8,11 +11,24 @@ export const analyzeUpload = async (req, res) => {
 
     let customMapping = null;
     if (req.body.customMapping) {
+      let parsed;
       try {
-        customMapping = typeof req.body.customMapping === 'string'
-          ? JSON.parse(req.body.customMapping)
-          : req.body.customMapping;
-      } catch {}
+        parsed =
+          typeof req.body.customMapping === 'string'
+            ? JSON.parse(req.body.customMapping)
+            : req.body.customMapping;
+      } catch {
+        return res.status(400).json({ message: 'Invalid JSON in customMapping field.' });
+      }
+
+      if (parsed && typeof parsed === 'object') {
+        customMapping = {};
+        for (const k of ['email', 'name', 'firstName', 'lastName', 'company']) {
+          if (typeof parsed[k] === 'string' && !FORBIDDEN_KEYS.has(parsed[k])) {
+            customMapping[k] = parsed[k];
+          }
+        }
+      }
     }
 
     const result = await excelExtractorService.analyzeFile({
@@ -24,8 +40,8 @@ export const analyzeUpload = async (req, res) => {
 
     return res.json(result);
   } catch (err) {
-    console.error('Smart Excel analyze error:', err);
-    return res.status(500).json({ message: err.message || 'Error parsing spreadsheet file.' });
+    console.error('Smart Excel analyze error:', err.message);
+    return res.status(400).json({ message: err.message || 'Error parsing spreadsheet file.' });
   }
 };
 
@@ -50,7 +66,7 @@ export const confirmSmartImport = async (req, res) => {
       ...result
     });
   } catch (err) {
-    console.error('Smart Excel confirm error:', err);
-    return res.status(500).json({ message: err.message || 'Failed to save contacts.' });
+    console.error('Smart Excel confirm error:', err.message);
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to save contacts.') });
   }
 };

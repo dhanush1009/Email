@@ -5,182 +5,314 @@ import Campaign from '../models/Campaign.js';
 import Contact from '../models/Contact.js';
 import EmailLog from '../models/EmailLog.js';
 import User from '../models/User.js';
-import { emailService, isEmailBlockedError } from '../services/emailService.js';
+import SuppressionEntry from '../models/SuppressionEntry.js';
+import DeadLetterJob from '../models/DeadLetterJob.js';
+import { emailService, classifySmtpError, detectProviderProfile } from '../services/emailService.js';
 import { notificationService } from '../services/notificationService.js';
-import { personalizeContent, personalizeSubject, getRawTextContent } from '../utils/personalize.js';
+import { personalizeContent, personalizeSubject, getRawTextContent, buildUnsubscribeUrl } from '../utils/personalize.js';
+import { generateSecureToken } from '../utils/crypto.js';
 
 const redisUrl = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
 let isRedisAvailable = false;
+let redisClient = null;
 let emailQueue = null;
 let queueWorker = null;
+let lastRedisError = '';
 
-// Initialize Redis connection
+const checkCampaignCompletion = async (campaignId) => {
+  try {
+    const remaining = await EmailLog.countDocuments({
+      campaignId,
+      status: { $in: ['queued', 'sending'] }
+    });
+    if (remaining === 0) {
+      await Campaign.findOneAndUpdate(
+        { _id: campaignId, status: 'processing' },
+        { status: 'completed', completedAt: new Date() }
+      );
+      console.log(`[Campaign Engine] Campaign ${campaignId} marked completed (0 remaining).`);
+    }
+  } catch (err) {
+    console.warn('[Campaign Engine] Completion check warning:', err.message);
+  }
+};
+
+export const getQueueHealthStatus = () => ({
+  redisConnected: isRedisAvailable,
+  queueInitialized: Boolean(emailQueue),
+  workerRunning: Boolean(queueWorker),
+  mode: isRedisAvailable ? 'bullmq-redis' : process.env.NODE_ENV === 'production' ? 'degraded-paused' : 'dev-in-memory',
+  lastError: lastRedisError || null
+});
+
+export const getRedisClient = () => (isRedisAvailable ? redisClient : null);
+
+/**
+ * Recover unfinished jobs when Redis reconnects after downtime or backend restart
+ */
+export const recoverUnfinishedQueueJobs = async () => {
+  if (!isRedisAvailable || !emailQueue) return { recovered: 0 };
+  try {
+    // Release stale 'sending' claims older than 10 minutes as ambiguous/queued reconciliation
+    const tenMinsAgo = new Date(Date.now() - 10 * 60 * 1000);
+    const staleSending = await EmailLog.find({
+      status: 'sending',
+      updatedAt: { $lte: tenMinsAgo }
+    }).limit(200);
+
+    for (const stale of staleSending) {
+      stale.ambiguousDelivery = true;
+      stale.status = 'failed';
+      stale.errorClassification = 'transient';
+      stale.errorMessage = 'Worker terminated mid-send; marked for manual reconciliation to prevent duplicate email.';
+      await stale.save();
+
+      await DeadLetterJob.create({
+        campaignId: stale.campaignId,
+        userId: stale.userId,
+        contactId: stale.contactId,
+        logId: stale._id,
+        recipientEmail: stale.recipientEmail,
+        errorType: 'ambiguous',
+        errorMessage: stale.errorMessage
+      }).catch(() => {});
+    }
+
+    const processingCampaigns = await Campaign.find({ status: 'processing' }).select('_id');
+    let recovered = 0;
+    for (const camp of processingCampaigns) {
+      const queuedLogs = await EmailLog.find({ campaignId: camp._id, status: 'queued' }).limit(500);
+      for (const log of queuedLogs) {
+        if (!log.contactId) continue;
+        await emailQueue.add(
+          'send-email',
+          {
+            campaignId: camp._id.toString(),
+            contactId: log.contactId.toString(),
+            logId: log._id.toString()
+          },
+          {
+            jobId: `camp_${camp._id}_rec_${log.contactId}`,
+            attempts: 4,
+            backoff: { type: 'exponential', delay: 5000 },
+            removeOnComplete: 500,
+            removeOnFail: 500
+          }
+        );
+        recovered++;
+      }
+      if (queuedLogs.length === 0) {
+        await checkCampaignCompletion(camp._id);
+      }
+    }
+
+    if (recovered > 0) {
+      console.log(`[BullMQ Recovery] Re-enqueued ${recovered} queued email job(s) after Redis reconnect.`);
+    }
+    return { recovered, staleAmbiguous: staleSending.length };
+  } catch (err) {
+    console.warn('[BullMQ Recovery Warning]:', err.message);
+    return { recovered: 0 };
+  }
+};
+
+// Initialize Redis & BullMQ Worker
 try {
   const connection = new IORedis(redisUrl, {
     maxRetriesPerRequest: null,
     connectTimeout: 10000,
-    retryStrategy: (times) => {
-      if (times > 5) {
-        return null;
-      }
-      return Math.min(times * 1000, 3000);
-    }
+    retryStrategy: (times) => Math.min(times * 1500, 15000)
+  });
+  redisClient = connection;
+
+  connection.on('ready', () => {
+    const safeDisplay = redisUrl.replace(/:[^:@]+@/, ':****@');
+    console.log(`[BullMQ] Connected to Redis at ${safeDisplay}`);
+    isRedisAvailable = true;
+    lastRedisError = '';
+    setTimeout(() => {
+      recoverUnfinishedQueueJobs().catch(() => {});
+    }, 1500);
   });
 
-  connection.on('connect', () => {
-    console.log(`[BullMQ] Connected to Redis at ${redisUrl}`);
-    isRedisAvailable = true;
+  connection.on('close', () => {
+    isRedisAvailable = false;
   });
 
   connection.on('error', (err) => {
     isRedisAvailable = false;
+    lastRedisError = err.message;
   });
 
   emailQueue = new Queue('mailflow-bulk-email-queue', { connection });
 
-  // Initialize BullMQ Worker
   queueWorker = new Worker(
     'mailflow-bulk-email-queue',
     async (job) => {
       const { campaignId, contactId, logId } = job.data;
-      try {
-        await processSingleEmail(campaignId, contactId, logId);
-      } catch (err) {
-        console.error(`[BullMQ Worker Job Error] Failed processing recipient ${contactId} in job ${job.id}:`, err.message);
-        // Do not rethrow unhandled errors so subsequent queue jobs continue smoothly without halting
-      }
+      const attempt = (job.attemptsMade || 0) + 1;
+      const maxAttempts = job.opts?.attempts || 4;
+      await processSingleEmail(campaignId, contactId, logId, { attempt, maxAttempts, isBullMq: true });
     },
     {
       connection,
-      concurrency: 5,
+      concurrency: 3,
       limiter: {
-        max: 20, // 20 emails per second maximum to respect provider rate limits
+        max: 5, // Conservative global limiter per second (provider profile further enforces per-account quotas)
         duration: 1000
       }
     }
   );
 
   queueWorker.on('failed', (job, err) => {
-    console.error(`[BullMQ Worker Job Failed] ${job.id}:`, err.message);
+    console.error(`[BullMQ Worker Job Failed] ${job?.id}:`, err.message);
   });
 } catch (err) {
-  console.warn('[BullMQ] Redis initialization skipped. Using in-memory resilient fallback queue.');
+  lastRedisError = err.message;
+  console.warn('[BullMQ] Redis initialization failed:', err.message);
 }
 
 /**
- * Process a single email send with duplicate prevention, suppression check & tracking
+ * Process a single email send with atomic claiming, global/user suppression check,
+ * rate-limit handling, and permanent vs transient failure handling.
  */
-export const processSingleEmail = async (campaignId, contactId, logId) => {
-  const [campaign, contact, emailLog] = await Promise.all([
-    Campaign.findById(campaignId),
-    Contact.findById(contactId),
-    EmailLog.findById(logId)
-  ]);
+export const processSingleEmail = async (
+  campaignId,
+  contactId,
+  logId,
+  { attempt = 1, maxAttempts = 4, isBullMq = false } = {}
+) => {
+  const campaign = await Campaign.findById(campaignId);
+  if (!campaign) return;
 
-  if (!campaign || !contact || !emailLog) return;
-
-  // 1. Check if campaign paused or cancelled
   if (campaign.status === 'paused' || campaign.status === 'cancelled') {
     return;
   }
 
-  // 2. Prevent duplicate sends (Requirement 8 & 15)
-  if (emailLog.status === 'delivered' || emailLog.status === 'opened') {
-    console.log(`[Duplicate Prevented] Skipping ${contact.email} already delivered.`);
+  // Atomic recipient-level claim: prevents concurrent workers from sending duplicates
+  const claimedLog = await EmailLog.findOneAndUpdate(
+    {
+      _id: logId,
+      campaignId,
+      status: 'queued',
+      ambiguousDelivery: { $ne: true }
+    },
+    {
+      $set: {
+        status: 'sending',
+        idempotencyKey: `${campaignId}:${contactId}`
+      }
+    },
+    { new: true }
+  );
+
+  if (!claimedLog) {
+    // Already sending, delivered, opened, clicked, or permanently failed
     return;
   }
 
-  // Helper to verify campaign completion
-  const checkCampaignCompletion = async (cId) => {
-    try {
-      const remainingQueued = await EmailLog.countDocuments({
-        campaignId: cId,
-        status: 'queued'
-      });
-      if (remainingQueued === 0) {
-        await Campaign.findByIdAndUpdate(cId, {
-          status: 'completed',
-          completedAt: new Date()
-        });
-        console.log(`[Campaign Engine] Campaign ${cId} marked completed (0 queued remaining).`);
-      }
-    } catch (cErr) {
-      console.warn('[Campaign Engine] Completion check warning:', cErr.message);
+  const contact = await Contact.findById(contactId);
+  if (!contact) {
+    claimedLog.status = 'failed';
+    claimedLog.errorClassification = 'permanent';
+    claimedLog.errorMessage = 'Recipient contact record missing.';
+    await claimedLog.save();
+    await checkCampaignCompletion(campaignId);
+    return;
+  }
+
+  // Ensure contact has secure random unsubscribeToken
+  if (!contact.unsubscribeToken) {
+    contact.unsubscribeToken = generateSecureToken(24);
+    await contact.save().catch(() => {});
+  }
+
+  const markSuppressedOrBlocked = async ({ status, replyStatus, reason, incrementBlocked = false }) => {
+    claimedLog.status = status;
+    claimedLog.replyStatus = replyStatus;
+    claimedLog.errorClassification = 'permanent';
+    claimedLog.errorMessage = reason;
+    if (incrementBlocked) {
+      claimedLog.isBlocked = true;
+      claimedLog.blockedReason = reason;
     }
+    await claimedLog.save();
+    const incFields = incrementBlocked ? { failedCount: 1, blockedCount: 1 } : { failedCount: 1 };
+    await Campaign.findByIdAndUpdate(campaignId, { $inc: incFields });
+    await checkCampaignCompletion(campaignId);
   };
 
-  // 3. Suppression List & Block List Check (Unsubscribed, Bounced, or Blocked)
-  if (contact.isUnsubscribed) {
-    emailLog.status = 'failed';
-    emailLog.replyStatus = 'Unsubscribed';
-    emailLog.errorMessage = 'Recipient is in suppression list (unsubscribed).';
-    await emailLog.save();
-    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
-    await checkCampaignCompletion(campaignId);
+  // Suppression checks: Contact flags + SuppressionEntry (user & global)
+  const cleanEmail = String(contact.email || '').toLowerCase().trim();
+  const suppressionHit = await SuppressionEntry.findOne({
+    email: cleanEmail,
+    $or: [
+      { scope: 'global' },
+      { scope: 'user', userId: campaign.userId }
+    ]
+  }).lean();
+
+  if (contact.isUnsubscribed || suppressionHit?.reason === 'unsubscribe' || suppressionHit?.reason === 'spam_complaint') {
+    await markSuppressedOrBlocked({
+      status: 'failed',
+      replyStatus: 'Unsubscribed',
+      reason: 'Recipient is on suppression list (unsubscribed).'
+    });
+    return;
+  }
+
+  if (contact.globalSuppressed || suppressionHit) {
+    await markSuppressedOrBlocked({
+      status: 'failed',
+      replyStatus: 'Bounced',
+      reason: `Suppressed email (${suppressionHit?.reason || contact.suppressionSource || 'global suppression'}).`
+    });
     return;
   }
 
   if (contact.isBlocked) {
-    emailLog.status = 'blocked';
-    emailLog.isBlocked = true;
-    emailLog.blockedReason = contact.blockedReason || 'Recipient address was previously blocked by mail server';
-    emailLog.errorMessage = `Recipient previously blocked (${contact.blockedReason || 'Mailbox rejected'}).`;
-    emailLog.replyStatus = 'Bounced';
-    await emailLog.save();
-    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1, blockedCount: 1 } });
-    await checkCampaignCompletion(campaignId);
+    await markSuppressedOrBlocked({
+      status: 'blocked',
+      replyStatus: 'Bounced',
+      reason: contact.blockedReason || 'Recipient address previously rejected by mail server.',
+      incrementBlocked: true
+    });
     return;
   }
 
   if (contact.isBounced) {
-    emailLog.status = 'bounced';
-    emailLog.replyStatus = 'Bounced';
-    emailLog.errorMessage = `Recipient previously bounced (${contact.bounceReason || 'Hard bounce'}).`;
-    await emailLog.save();
-    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
-    await checkCampaignCompletion(campaignId);
+    await markSuppressedOrBlocked({
+      status: 'bounced',
+      replyStatus: 'Bounced',
+      reason: `Recipient previously bounced (${contact.bounceReason || 'Hard bounce'}).`
+    });
     return;
   }
 
-  // 3b. Verification Deliverability Safety Guard (Exclude Invalid and Risky by default)
-  if (contact.verificationStatus === 'Invalid') {
-    emailLog.status = 'failed';
-    emailLog.errorMessage = `Recipient excluded: Invalid email address (${contact.verificationReason || 'Failed verification checks'}).`;
-    await emailLog.save();
-    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
-    await checkCampaignCompletion(campaignId);
+  if (contact.verificationStatus === 'Invalid' || contact.verificationStatus === 'Risky') {
+    await markSuppressedOrBlocked({
+      status: 'failed',
+      replyStatus: 'Email Sent',
+      reason: `Excluded by verification guard (${contact.verificationStatus}: ${contact.verificationReason || 'Not deliverable'}).`
+    });
     return;
   }
 
-  if (contact.verificationStatus === 'Risky') {
-    emailLog.status = 'failed';
-    emailLog.errorMessage = `Recipient excluded by default: High-risk/disposable address (${contact.verificationReason || 'Flagged as risky'}).`;
-    await emailLog.save();
-    await Campaign.findByIdAndUpdate(campaignId, { $inc: { failedCount: 1 } });
-    await checkCampaignCompletion(campaignId);
-    return;
-  }
-
-  // 4. Load sender user & SMTP credentials
-  const user = await User.findById(campaign.userId);
-  const smtpSettings = user?.smtpSettings || {};
-
+  // Load sender user WITH decrypted SMTP credentials
+  const user = await User.findById(campaign.userId).select('+smtpSettings.pass +brevoApiKey');
+  const smtpSettings = user ? user.getDecryptedSmtpSettings() : {};
   const baseUrl = process.env.BASE_URL || 'http://localhost:5000';
 
-  // 5. Personalize Subject and Content with dynamic fallbacks
-  const personalizedSubject = personalizeSubject({
-    subject: campaign.subject,
-    contact
-  });
-
+  const unsubscribeUrl = buildUnsubscribeUrl({ baseUrl, contact, campaign });
+  const personalizedSubject = personalizeSubject({ subject: campaign.subject, contact });
   const personalizedBody = personalizeContent({
     template: campaign.body,
     contact,
     campaign,
-    logId: emailLog._id.toString(),
+    logId: claimedLog._id.toString(),
+    trackingToken: claimedLog.trackingToken || '',
     baseUrl
   });
-
   const rawText = getRawTextContent({
     template: campaign.body,
     contact,
@@ -193,41 +325,41 @@ export const processSingleEmail = async (campaignId, contactId, logId) => {
 
     const result = await emailService.sendEmail({
       from: fromAddress,
-      to: contact.email,
+      to: cleanEmail,
       subject: personalizedSubject,
       html: personalizedBody,
       text: rawText,
       replyTo: campaign.replyTo || undefined,
+      unsubscribeUrl,
       smtpSettings
     });
 
-    // Mark as delivered and set reply/follow-up tracking
-    emailLog.status = 'delivered';
-    emailLog.replyStatus = 'Waiting for Reply';
-    emailLog.deliveredAt = new Date();
-    emailLog.sentAt = new Date();
-    emailLog.smtpMessageId = result.messageId;
-    emailLog.companyName = contact.companyName || contact.company || '';
+    claimedLog.status = 'delivered';
+    claimedLog.replyStatus = 'Waiting for Reply';
+    claimedLog.deliveredAt = new Date();
+    claimedLog.sentAt = new Date();
+    claimedLog.smtpMessageId = result.messageId;
+    claimedLog.companyName = contact.companyName || contact.company || '';
+    claimedLog.errorClassification = 'none';
+    claimedLog.errorMessage = '';
 
-    // Schedule automatic follow-up (default 48 hours = 2 days)
     if (campaign.followUpConfig?.enabled !== false) {
       const waitHours = Number(campaign.followUpConfig?.waitHours) || 48;
-      emailLog.nextFollowUpDate = new Date(Date.now() + waitHours * 3600 * 1000);
+      claimedLog.nextFollowUpDate = new Date(Date.now() + waitHours * 3600 * 1000);
     }
 
-    // Record initial message in conversation history
-    if (!emailLog.conversationHistory) emailLog.conversationHistory = [];
-    emailLog.conversationHistory.push({
+    if (!claimedLog.conversationHistory) claimedLog.conversationHistory = [];
+    claimedLog.conversationHistory.push({
       type: 'outbound_initial',
       sender: campaign.senderEmail,
-      recipient: contact.email,
+      recipient: cleanEmail,
       subject: personalizedSubject,
       body: personalizedBody,
       timestamp: new Date(),
       messageId: result.messageId
     });
 
-    await emailLog.save();
+    await claimedLog.save();
 
     await Campaign.findByIdAndUpdate(campaignId, {
       $inc: {
@@ -240,187 +372,314 @@ export const processSingleEmail = async (campaignId, contactId, logId) => {
 
     await checkCampaignCompletion(campaignId);
   } catch (err) {
-    const isBlocked = isEmailBlockedError(err);
+    const classified = classifySmtpError(err);
 
-    if (isBlocked) {
-      const blockReason = err.message || err.response || 'Recipient rejected/blocked by mail server (SMTP 550 Blocked)';
-      console.error(`[Delivery BLOCKED] 🚨 Email to ${contact.email} was blocked:`, blockReason);
+    // Handle Quota / Temporary Rate-Limit or Transient SMTP error with retry if attempts remain
+    if (classified.retryable && isBullMq && attempt < maxAttempts) {
+      claimedLog.status = 'queued';
+      claimedLog.errorClassification = 'transient';
+      claimedLog.errorMessage = `Retry ${attempt}/${maxAttempts}: ${err.message}`;
+      claimedLog.retryCount = (claimedLog.retryCount || 0) + 1;
+      await claimedLog.save();
+      // Re-throw so BullMQ retries with exponential backoff
+      throw err;
+    }
 
-      emailLog.status = 'blocked';
-      emailLog.isBlocked = true;
-      emailLog.blockedReason = blockReason;
-      emailLog.blockedAt = new Date();
-      emailLog.errorMessage = blockReason;
-      emailLog.replyStatus = 'Bounced';
-      await emailLog.save();
+    if (classified.isRecipientBlocked) {
+      const blockReason = err.message || err.response || 'Recipient rejected by remote mail server (SMTP 550)';
+      claimedLog.status = 'blocked';
+      claimedLog.isBlocked = true;
+      claimedLog.blockedReason = blockReason;
+      claimedLog.blockedAt = new Date();
+      claimedLog.errorMessage = blockReason;
+      claimedLog.errorClassification = 'permanent';
+      claimedLog.replyStatus = 'Bounced';
+      await claimedLog.save();
 
-      // Flag contact as blocked so future sends skip this address automatically
       contact.isBlocked = true;
       contact.isBounced = true;
       contact.bounceReason = blockReason;
       await contact.save().catch(() => {});
 
+      await SuppressionEntry.findOneAndUpdate(
+        { email: cleanEmail, scope: 'user', userId: campaign.userId },
+        {
+          email: cleanEmail,
+          scope: 'user',
+          userId: campaign.userId,
+          reason: 'hard_bounce',
+          sourceCampaignId: campaign._id,
+          sourceContactId: contact._id,
+          sourceMethod: 'smtp_bounce',
+          details: blockReason
+        },
+        { upsert: true }
+      ).catch(() => {});
+
+      await DeadLetterJob.create({
+        campaignId: campaign._id,
+        userId: campaign.userId,
+        contactId: contact._id,
+        logId: claimedLog._id,
+        recipientEmail: cleanEmail,
+        errorType: 'permanent',
+        errorCode: String(err.responseCode || err.code || '550'),
+        errorMessage: blockReason,
+        attempts: attempt
+      }).catch(() => {});
+
       await Campaign.findByIdAndUpdate(campaignId, {
         $inc: { failedCount: 1, blockedCount: 1 }
       });
 
-      // SUDDEN NOTIFICATION: Real-time SSE browser push + DB record + Alert email
-      notificationService.notifyEmailBlocked({
-        userId: campaign.userId,
-        campaignId: campaign._id,
-        campaignName: campaign.name,
-        recipientEmail: contact.email,
-        reason: blockReason,
-        details: err.stack || err.message
-      }).catch(notifErr => {
-        console.warn('[EmailQueue] Notification dispatch warning:', notifErr.message);
-      });
-
-      console.log(`[Continuous Delivery] Recipient ${contact.email} blocked. CONTINUING remaining campaign emails without interruption...`);
+      notificationService
+        .notifyEmailBlocked({
+          userId: campaign.userId,
+          campaignId: campaign._id,
+          campaignName: campaign.name,
+          recipientEmail: cleanEmail,
+          reason: blockReason
+        })
+        .catch(() => {});
     } else {
-      console.error(`[Delivery Error] Failed sending to ${contact.email}:`, err.message);
+      claimedLog.status = 'failed';
+      claimedLog.errorClassification = classified.classification;
+      claimedLog.errorMessage = err.message || 'SMTP transmission failed';
+      claimedLog.retryCount = (claimedLog.retryCount || 0) + 1;
+      await claimedLog.save();
 
-      emailLog.status = 'failed';
-      emailLog.errorMessage = err.message || 'SMTP transmission error';
-      emailLog.retryCount = (emailLog.retryCount || 0) + 1;
-      await emailLog.save();
+      await DeadLetterJob.create({
+        campaignId: campaign._id,
+        userId: campaign.userId,
+        contactId: contact._id,
+        logId: claimedLog._id,
+        recipientEmail: cleanEmail,
+        errorType: classified.retryable ? 'transient_exhausted' : 'permanent',
+        errorCode: String(err.responseCode || err.code || ''),
+        errorMessage: claimedLog.errorMessage,
+        attempts: attempt
+      }).catch(() => {});
 
       await Campaign.findByIdAndUpdate(campaignId, {
         $inc: { failedCount: 1 }
       });
+
+      // Auto-pause campaign on fatal authentication error so remaining recipients don't fail needlessly
+      if (classified.isAuthError) {
+        await Campaign.findByIdAndUpdate(campaignId, { status: 'paused' });
+        console.error(`[Campaign Auto-Paused] SMTP authentication error in campaign ${campaignId}: ${err.message}`);
+      }
     }
 
-    // Always check for completion so failed/blocked last emails don't leave campaign stuck
     await checkCampaignCompletion(campaignId);
   }
 };
 
 /**
- * Resilient In-Memory Queue processor for when Redis is not running
+ * Local development in-memory batch processor ONLY when Redis is unavailable and NODE_ENV !== 'production'
  */
 const runInMemoryBatchQueue = async (campaignId, recipientList) => {
-  console.log(`[Batch Processor] Processing ${recipientList.length} recipients in controlled batches with continuous delivery...`);
-  
-  const batchSize = 10;
-  const delayBetweenBatches = 800; // 800ms delay between batches
+  console.log(`[Dev In-Memory Queue] Processing ${recipientList.length} recipients locally...`);
+  const batchSize = 5;
+  const delayBetweenBatches = 1000;
 
   for (let i = 0; i < recipientList.length; i += batchSize) {
-    const batch = recipientList.slice(i, i + batchSize);
-
-    // Check if campaign was paused during loop
-    const currentCamp = await Campaign.findById(campaignId);
-    if (currentCamp?.status === 'paused' || currentCamp?.status === 'cancelled') {
-      console.log(`[Batch Processor] Campaign ${campaignId} paused/cancelled during batch execution.`);
+    const currentCamp = await Campaign.findById(campaignId).select('status');
+    if (!currentCamp || currentCamp.status === 'paused' || currentCamp.status === 'cancelled') {
       return;
     }
 
-    // Process batch concurrently, safely catching each item so ONE error NEVER stops the rest!
+    const batch = recipientList.slice(i, i + batchSize);
     await Promise.all(
-      batch.map(async (item) => {
-        try {
-          await processSingleEmail(campaignId, item.contactId, item.logId);
-        } catch (itemErr) {
-          console.error(`[Batch Worker Exception] Recipient ${item.contactId} error:`, itemErr.message);
-          // Catch error cleanly so the other emails in this batch and next batches keep sending!
-        }
-      })
+      batch.map((item) =>
+        processSingleEmail(campaignId, item.contactId, item.logId, {
+          attempt: 1,
+          maxAttempts: 1,
+          isBullMq: false
+        }).catch((err) => {
+          console.error(`[Dev Queue Error] ${item.contactId}:`, err.message);
+        })
+      )
     );
 
     if (i + batchSize < recipientList.length) {
-      await new Promise(resolve => setTimeout(resolve, delayBetweenBatches));
+      await new Promise((resolve) => setTimeout(resolve, delayBetweenBatches));
     }
   }
 
-  // Final check to mark campaign completed
-  await Campaign.findByIdAndUpdate(campaignId, {
-    status: 'completed',
-    completedAt: new Date()
-  });
-  console.log(`[Batch Processor] Campaign ${campaignId} completed! All available recipients processed.`);
+  await checkCampaignCompletion(campaignId);
 };
 
 /**
- * Dispatch an entire campaign to the background queue worker
+ * Atomically dispatch a campaign to BullMQ + Upstash Redis (or dev in-memory fallback in non-production)
  */
-export const dispatchCampaign = async (campaignId) => {
-  const campaign = await Campaign.findById(campaignId);
-  if (!campaign) throw new Error('Campaign not found');
-
-  // Mark status as processing
-  campaign.status = 'processing';
-  campaign.sentAt = new Date();
-  await campaign.save();
-
-  // Find recipients based on campaign settings, excluding suppressed and invalid addresses by default
-  let contactQuery = {
-    userId: campaign.userId,
-    isUnsubscribed: false,
-    isBounced: false,
-    isBlocked: { $ne: true },
-    verificationStatus: { $nin: ['Invalid', 'Risky'] }
-  };
-
-  if (campaign.recipientType === 'group' && campaign.group) {
-    contactQuery.group = campaign.group;
+export const dispatchCampaign = async (
+  campaignId,
+  { allowedFromStatuses = ['draft', 'scheduled', 'paused', 'failed', 'completed'], onlyQueuedLogs = false } = {}
+) => {
+  // In production, refuse to run ephemeral in-memory queue when Redis is down
+  if (process.env.NODE_ENV === 'production' && (!isRedisAvailable || !emailQueue)) {
+    const err = new Error('Redis queue is currently unavailable. Dispatch paused safely; no emails were sent.');
+    err.statusCode = 503;
+    throw err;
   }
 
-  const contacts = await Contact.find(contactQuery);
+  const dispatchLockId = generateSecureToken(12);
 
-  if (contacts.length === 0) {
-    campaign.status = 'completed';
-    campaign.completedAt = new Date();
-    await campaign.save();
-    return { dispatched: 0 };
+  // Atomic campaign state claim prevents duplicate concurrent dispatches
+  const campaign = await Campaign.findOneAndUpdate(
+    {
+      _id: campaignId,
+      status: { $in: allowedFromStatuses }
+    },
+    {
+      $set: {
+        status: 'processing',
+        dispatchLockId,
+        lastDispatchAt: new Date(),
+        sentAt: new Date()
+      }
+    },
+    { new: true }
+  );
+
+  if (!campaign) {
+    const existing = await Campaign.findById(campaignId).select('status');
+    if (!existing) {
+      const notFoundErr = new Error('Campaign not found');
+      notFoundErr.statusCode = 404;
+      throw notFoundErr;
+    }
+    const conflictErr = new Error(`Campaign cannot be dispatched while status is "${existing.status}".`);
+    conflictErr.statusCode = 409;
+    throw conflictErr;
   }
 
-  campaign.totalRecipients = contacts.length;
-  await campaign.save();
+  const user = await User.findById(campaign.userId).select('+smtpSettings.pass');
+  const providerProfile = detectProviderProfile(user ? user.getDecryptedSmtpSettings() : {});
 
-  // Create EmailLog entries with duplicate prevention
   const queuePayloads = [];
-  const seenEmails = new Set();
 
-  for (const contact of contacts) {
-    const cleanEmail = String(contact.email || '').toLowerCase().trim();
-    if (!cleanEmail || seenEmails.has(cleanEmail)) continue;
-    seenEmails.add(cleanEmail);
-
-    let log = await EmailLog.findOne({ campaignId: campaign._id, recipientEmail: cleanEmail });
-
-    if (!log) {
-      log = await EmailLog.create({
-        campaignId: campaign._id,
-        userId: campaign.userId,
-        contactId: contact._id,
-        recipientEmail: contact.email,
-        recipientName: [contact.firstName, contact.lastName].filter(Boolean).join(' ') || contact.email,
-        status: 'queued',
-        trackingToken: Math.random().toString(36).substring(2, 15)
+  if (onlyQueuedLogs) {
+    const queuedLogs = await EmailLog.find({ campaignId: campaign._id, status: 'queued' });
+    for (const log of queuedLogs) {
+      if (!log.contactId) continue;
+      queuePayloads.push({
+        campaignId: campaign._id.toString(),
+        contactId: log.contactId.toString(),
+        logId: log._id.toString()
       });
     }
-
-    queuePayloads.push({
-      campaignId: campaign._id.toString(),
-      contactId: contact._id.toString(),
-      logId: log._id.toString()
-    });
-  }
-
-  // If BullMQ + Redis is connected, queue via BullMQ
-  if (isRedisAvailable && emailQueue) {
-    for (const item of queuePayloads) {
-      await emailQueue.add('send-email', item, {
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 }
-      });
-    }
-    console.log(`[BullMQ] Enqueued ${queuePayloads.length} jobs for campaign ${campaignId}`);
   } else {
-    // Run resilient asynchronous batch worker
-    setImmediate(() => {
-      runInMemoryBatchQueue(campaignId, queuePayloads);
-    });
+    const contactQuery = {
+      userId: campaign.userId,
+      isUnsubscribed: false,
+      isBounced: false,
+      isBlocked: { $ne: true },
+      globalSuppressed: { $ne: true },
+      verificationStatus: { $nin: ['Invalid', 'Risky'] }
+    };
+
+    if (campaign.recipientType === 'group' && campaign.group) {
+      contactQuery.group = campaign.group;
+    }
+
+    const contacts = await Contact.find(contactQuery);
+
+    if (contacts.length === 0) {
+      campaign.status = 'completed';
+      campaign.completedAt = new Date();
+      await campaign.save();
+      return { dispatched: 0, message: 'No eligible contacts matched.' };
+    }
+
+    // Check global + per-user suppression list once in bulk
+    const cleanEmails = contacts.map((c) => String(c.email || '').toLowerCase().trim()).filter(Boolean);
+    const suppressedDocs = await SuppressionEntry.find({
+      email: { $in: cleanEmails },
+      $or: [{ scope: 'global' }, { scope: 'user', userId: campaign.userId }]
+    })
+      .select('email')
+      .lean();
+    const suppressedSet = new Set(suppressedDocs.map((s) => s.email));
+
+    const eligibleContacts = contacts.filter((c) => !suppressedSet.has(String(c.email || '').toLowerCase().trim()));
+    campaign.totalRecipients = eligibleContacts.length;
+    await campaign.save();
+
+    if (eligibleContacts.length === 0) {
+      campaign.status = 'completed';
+      campaign.completedAt = new Date();
+      await campaign.save();
+      return { dispatched: 0, message: 'All contacts in target audience are suppressed.' };
+    }
+
+    const seenEmails = new Set();
+
+    for (const contact of eligibleContacts) {
+      const cleanEmail = String(contact.email || '').toLowerCase().trim();
+      if (!cleanEmail || seenEmails.has(cleanEmail)) continue;
+      seenEmails.add(cleanEmail);
+
+      if (!contact.unsubscribeToken) {
+        contact.unsubscribeToken = generateSecureToken(24);
+        await contact.save().catch(() => {});
+      }
+
+      let log = await EmailLog.findOne({ campaignId: campaign._id, recipientEmail: cleanEmail });
+
+      if (!log) {
+        log = await EmailLog.create({
+          campaignId: campaign._id,
+          userId: campaign.userId,
+          contactId: contact._id,
+          recipientEmail: cleanEmail,
+          recipientName: [contact.firstName, contact.lastName].filter(Boolean).join(' ') || cleanEmail,
+          status: 'queued',
+          idempotencyKey: `${campaign._id}:${contact._id}`,
+          trackingToken: generateSecureToken(16)
+        });
+      }
+
+      if (log.status === 'queued') {
+        queuePayloads.push({
+          campaignId: campaign._id.toString(),
+          contactId: contact._id.toString(),
+          logId: log._id.toString()
+        });
+      }
+    }
   }
 
-  return { dispatched: queuePayloads.length };
+  if (queuePayloads.length === 0) {
+    await checkCampaignCompletion(campaign._id);
+    return { dispatched: 0, queuedMode: 'none', message: 'All eligible recipients were already processed.' };
+  }
+
+  if (isRedisAvailable && emailQueue) {
+    const intervalMs = Math.max(250, Math.floor(1000 / Math.max(1, providerProfile.maxPerSecond)));
+    for (let idx = 0; idx < queuePayloads.length; idx++) {
+      const item = queuePayloads[idx];
+      await emailQueue.add('send-email', item, {
+        jobId: `camp_${item.campaignId}_rec_${item.contactId}_log_${item.logId}`,
+        delay: idx * intervalMs,
+        attempts: 4,
+        backoff: { type: 'exponential', delay: 5000 },
+        removeOnComplete: 500,
+        removeOnFail: 500
+      });
+    }
+    console.log(`[BullMQ] Enqueued ${queuePayloads.length} jobs for campaign ${campaignId} (${providerProfile.name} spacing: ${intervalMs}ms)`);
+    return { dispatched: queuePayloads.length, queuedMode: 'bullmq-redis' };
+  }
+
+  // Dev-only fallback
+  setImmediate(() => {
+    runInMemoryBatchQueue(campaignId, queuePayloads);
+  });
+  return {
+    dispatched: queuePayloads.length,
+    queuedMode: 'dev-in-memory',
+    message: 'Dispatched via local development in-memory queue (Redis offline).'
+  };
 };

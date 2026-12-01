@@ -26,10 +26,13 @@ const HistoryPage = () => {
   const loadHistory = async () => {
     setLoading(true);
     try {
-      const res = await campaignService.getCampaigns({ status: 'completed' });
-      setCampaigns(res.campaigns || []);
+      const res = await campaignService.getCampaigns();
+      const historical = (res.campaigns || []).filter((c) =>
+        ['completed', 'failed', 'cancelled', 'paused'].includes(c.status)
+      );
+      setCampaigns(historical);
     } catch (err) {
-      console.error('Failed to load campaign history:', err);
+      error(err.response?.data?.message || 'Failed to load campaign history.');
     } finally {
       setLoading(false);
     }
@@ -57,8 +60,8 @@ const HistoryPage = () => {
 
   const filtered = campaigns.filter(c =>
     !search ||
-    c.name.toLowerCase().includes(search.toLowerCase()) ||
-    c.subject.toLowerCase().includes(search.toLowerCase())
+    (c.name || '').toLowerCase().includes(search.toLowerCase()) ||
+    (c.subject || '').toLowerCase().includes(search.toLowerCase())
   );
 
   return (

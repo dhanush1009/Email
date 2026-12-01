@@ -2,33 +2,74 @@ import cron from 'node-cron';
 import Campaign from '../models/Campaign.js';
 import ScheduledJob from '../models/ScheduledJob.js';
 import User from '../models/User.js';
-import { dispatchCampaign } from './emailQueue.js';
+import { dispatchCampaign, getRedisClient } from './emailQueue.js';
 import { followUpService } from '../services/followUpService.js';
 import { replyMonitorService } from '../services/replyMonitorService.js';
+import { generateSecureToken } from '../utils/crypto.js';
+
+const INSTANCE_ID = `worker-${process.pid}-${generateSecureToken(4)}`;
+let isSchedulerRunning = false;
+let isMailboxSyncRunning = false;
+let lastSchedulerTickAt = null;
+let overdueCountCached = 0;
+
+export const getSchedulerHealthStatus = () => ({
+  instanceId: INSTANCE_ID,
+  schedulerTickRunning: isSchedulerRunning,
+  mailboxSyncRunning: isMailboxSyncRunning,
+  lastSchedulerTickAt,
+  overdueScheduledCount: overdueCountCached
+});
 
 /**
- * MailFlow Persistent Email Scheduler & Automation Watchdog
- * - Checks every 30 seconds for scheduled campaigns that reached their scheduled time.
- * - Checks every 30 seconds for recipients due for automated follow-ups.
- * - Polls user mailboxes for incoming replies every 2 minutes.
- * - Persists all scheduled jobs across server restarts.
+ * Acquire an optional Redis distributed lock to prevent multi-instance cron races
  */
-export const initScheduler = () => {
-  console.log('[Scheduler] Initializing automated scheduler, follow-up engine, and mailbox monitor watchdog...');
+const withDistributedLock = async (lockKey, ttlMs, fn) => {
+  const redis = getRedisClient();
+  const lockValue = INSTANCE_ID;
+  let acquiredRedisLock = false;
 
-  // 1. Immediately check for past due scheduled campaigns & follow-ups upon server startup
+  if (redis) {
+    try {
+      const res = await redis.set(lockKey, lockValue, 'PX', ttlMs, 'NX');
+      if (res !== 'OK') {
+        return null; // Another Render/worker instance currently holds the lock
+      }
+      acquiredRedisLock = true;
+    } catch {
+      // Proceed cleanly using MongoDB atomic document locks if Redis command failed transiently
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquiredRedisLock && redis) {
+      try {
+        const current = await redis.get(lockKey);
+        if (current === lockValue) {
+          await redis.del(lockKey);
+        }
+      } catch {}
+    }
+  }
+};
+
+export const initScheduler = () => {
+  console.log(`[Scheduler:${INSTANCE_ID}] Initializing distributed scheduler, follow-up engine, and IMAP watchdog...`);
+
+  // Startup overdue recovery & sync
   checkAndExecuteScheduledJobs();
   followUpService.processDueFollowUps().catch((e) => console.error('[FollowUp Init Error]:', e.message));
 
-  // Run initial mailbox reply check on startup
   (async () => {
     try {
-      const users = await User.find({});
+      const users = await User.find({}).select('name email smtpSettings imapSettings +smtpSettings.pass +imapSettings.pass');
       for (const u of users) {
-        const hasCreds = (u.smtpSettings?.user && u.smtpSettings?.pass && u.smtpSettings.user !== 'mailflow_demo_login') ||
+        const imap = u.getDecryptedImapSettings();
+        const hasCreds = (imap.user && imap.pass && imap.user !== 'mailflow_demo_login') ||
                          (process.env.SMTP_USER && process.env.SMTP_PASS);
         if (hasCreds) {
-          console.log(`[Scheduler] Initial startup mailbox reply check for ${u.email}...`);
           await replyMonitorService.checkUserMailbox(u._id);
         }
       }
@@ -37,66 +78,121 @@ export const initScheduler = () => {
     }
   })();
 
-  // 2. Run recurring checks every 30 seconds for scheduled campaigns & due follow-ups
+  // Every 30 seconds: scheduled campaigns & follow-ups with in-process guard + Redis/Mongo atomic locks
   cron.schedule('*/30 * * * * *', async () => {
-    await checkAndExecuteScheduledJobs();
+    if (isSchedulerRunning) return;
+    isSchedulerRunning = true;
     try {
-      await followUpService.processDueFollowUps();
+      await checkAndExecuteScheduledJobs();
+      await withDistributedLock('mailflow:lock:followups', 25000, async () => {
+        await followUpService.processDueFollowUps();
+      });
     } catch (e) {
-      console.error('[FollowUp Cron Error]:', e.message);
+      console.error('[Scheduler Cron Error]:', e.message);
+    } finally {
+      lastSchedulerTickAt = new Date().toISOString();
+      isSchedulerRunning = false;
     }
   });
 
-  // 3. Poll mailboxes for incoming replies every 60 seconds (1 minute)
+  // Every 60 seconds: IMAP reply monitoring across active accounts
   cron.schedule('* * * * *', async () => {
+    if (isMailboxSyncRunning) return;
+    isMailboxSyncRunning = true;
     try {
-      const users = await User.find({});
-
-      for (const u of users) {
-        try {
-          const hasCreds = (u.smtpSettings?.user && u.smtpSettings?.pass && u.smtpSettings.user !== 'mailflow_demo_login') ||
-                           (process.env.SMTP_USER && process.env.SMTP_PASS);
-          if (hasCreds) {
-            await replyMonitorService.checkUserMailbox(u._id);
+      await withDistributedLock('mailflow:lock:imap_sync', 55000, async () => {
+        const users = await User.find({}).select('email smtpSettings imapSettings +smtpSettings.pass +imapSettings.pass');
+        for (const u of users) {
+          try {
+            const imap = u.getDecryptedImapSettings();
+            const hasCreds = (imap.user && imap.pass && imap.user !== 'mailflow_demo_login') ||
+                             (process.env.SMTP_USER && process.env.SMTP_PASS);
+            if (hasCreds) {
+              await replyMonitorService.checkUserMailbox(u._id);
+            }
+          } catch (mailErr) {
+            console.warn(`[Mailbox Monitor Cron Warning for ${u.email}]:`, mailErr.message);
           }
-        } catch (mailErr) {
-          // Log without crashing scheduler
-          console.warn(`[Mailbox Monitor Cron Warning for ${u.email}]:`, mailErr.message);
         }
-      }
+      });
     } catch (err) {
       console.error('[Mailbox Monitor Cron Error]:', err.message);
+    } finally {
+      isMailboxSyncRunning = false;
     }
   });
 };
 
-const checkAndExecuteScheduledJobs = async () => {
+export const checkAndExecuteScheduledJobs = async () => {
   const now = new Date();
 
   try {
-    const dueCampaigns = await Campaign.find({
+    // Count overdue scheduled campaigns (more than 2 minutes past schedule)
+    const twoMinutesAgo = new Date(now.getTime() - 2 * 60 * 1000);
+    overdueCountCached = await Campaign.countDocuments({
       status: 'scheduled',
-      scheduledAt: { $lte: now }
+      scheduledAt: { $lte: twoMinutesAgo }
     });
 
-    for (const campaign of dueCampaigns) {
-      console.log(`[Scheduler] Executing scheduled campaign: "${campaign.name}" (${campaign._id})`);
+    const dueIds = await Campaign.find({
+      status: 'scheduled',
+      scheduledAt: { $lte: now }
+    })
+      .select('_id')
+      .limit(20)
+      .lean();
+
+    for (const item of dueIds) {
+      const executionId = generateSecureToken(10);
+
+      // Atomically claim ScheduledJob first
+      await ScheduledJob.findOneAndUpdate(
+        { campaignId: item._id, status: 'pending' },
+        {
+          $set: {
+            status: 'processing',
+            executionId,
+            lockedAt: new Date(),
+            lockedBy: INSTANCE_ID
+          }
+        }
+      );
 
       try {
-        await dispatchCampaign(campaign._id);
+        // dispatchCampaign performs atomic Campaign claim (status: 'scheduled' -> 'processing')
+        const dispatchRes = await dispatchCampaign(item._id, {
+          allowedFromStatuses: ['scheduled']
+        });
 
         await ScheduledJob.findOneAndUpdate(
-          { campaignId: campaign._id, status: 'pending' },
-          { status: 'completed', executedAt: new Date() }
+          { campaignId: item._id, executionId },
+          {
+            $set: {
+              status: 'completed',
+              executedAt: new Date(),
+              errorMessage: ''
+            }
+          }
         );
+        console.log(`[Scheduler:${INSTANCE_ID}] Executed scheduled campaign ${item._id} (${dispatchRes.dispatched} queued).`);
       } catch (err) {
-        console.error(`[Scheduler Error] Failed executing campaign ${campaign._id}:`, err.message);
-        campaign.status = 'failed';
-        await campaign.save();
+        // 409 means another instance already claimed it cleanly; ignore without marking failed
+        if (err.statusCode === 409) {
+          continue;
+        }
+        console.error(`[Scheduler Error] Failed executing campaign ${item._id}:`, err.message);
+
+        // If Redis degraded (503), keep campaign scheduled/recoverable instead of permanently failing
+        if (err.statusCode !== 503) {
+          await Campaign.findOneAndUpdate(
+            { _id: item._id, status: { $in: ['scheduled', 'processing'] } },
+            { $set: { status: 'failed' } }
+          );
+        }
 
         await ScheduledJob.findOneAndUpdate(
-          { campaignId: campaign._id, status: 'pending' },
-          { status: 'failed', errorMessage: err.message }
+          { campaignId: item._id, executionId },
+          { $set: { status: err.statusCode === 503 ? 'pending' : 'failed', errorMessage: err.message } }
         );
       }
     }
