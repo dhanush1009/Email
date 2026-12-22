@@ -204,11 +204,12 @@ export const sendManualReply = async (req, res) => {
 
     const [campaign, user] = await Promise.all([
       Campaign.findOne({ _id: log.campaignId, userId: req.user._id }),
-      User.findById(req.user._id).select('+smtpSettings.pass')
+      User.findById(req.user._id).select('+smtpSettings.pass +brevoApiKey')
     ]);
     if (!user) return res.status(404).json({ message: 'User account not found' });
 
     const smtpSettings = user.getDecryptedSmtpSettings();
+    const brevoApiKey = user.getDecryptedBrevoApiKey();
     const senderName = sanitizeHeaderValue(campaign?.senderName || user.name || 'MailFlow');
     const senderEmail = sanitizeHeaderValue(campaign?.senderEmail || smtpSettings.fromEmail || user.email);
     const fromAddress = `"${senderName}" <${senderEmail}>`;
@@ -231,7 +232,8 @@ export const sendManualReply = async (req, res) => {
       html: htmlBody,
       text: replyBody,
       headers,
-      smtpSettings
+      smtpSettings,
+      brevoApiKey
     });
 
     if (!log.conversationHistory) log.conversationHistory = [];

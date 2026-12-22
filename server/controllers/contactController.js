@@ -64,7 +64,10 @@ export const getContact = async (req, res) => {
 
 export const createContact = async (req, res) => {
   try {
-    const { email, firstName, lastName, company, jobTitle, phone, group, category, tags, customFields } = req.body;
+    const { email, name, firstName, lastName, company, jobTitle, phone, group, category, tags, customFields } = req.body;
+    const nameParts = typeof name === 'string' && name.trim() ? name.trim().split(/\s+/) : [];
+    const resolvedFirstName = firstName !== undefined ? firstName : (nameParts[0] || '');
+    const resolvedLastName = lastName !== undefined ? lastName : (nameParts.slice(1).join(' ') || '');
 
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({ message: 'A valid email address is required.' });
@@ -80,8 +83,8 @@ export const createContact = async (req, res) => {
     const contact = await Contact.create({
       userId: req.user._id,
       email: email.toLowerCase().trim(),
-      firstName: firstName || '',
-      lastName: lastName || '',
+      firstName: resolvedFirstName || '',
+      lastName: resolvedLastName || '',
       company: company || '',
       companyName: company || '',
       jobTitle: jobTitle || '',

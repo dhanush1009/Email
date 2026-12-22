@@ -266,6 +266,7 @@ export const getAudienceSummary = async (req, res) => {
           isUnsubscribed: false,
           isBounced: false,
           isBlocked: { $ne: true },
+          globalSuppressed: { $ne: true },
           verificationStatus: { $nin: ['Invalid', 'Risky'] }
         })
       ]);
@@ -443,6 +444,7 @@ export const sendTestEmail = async (req, res) => {
 
     const user = await User.findById(req.user._id).select('+smtpSettings.pass +brevoApiKey');
     const smtpSettings = user ? user.getDecryptedSmtpSettings() : {};
+    const brevoApiKey = user ? user.getDecryptedBrevoApiKey() : '';
 
     const cleanSenderEmail =
       smtpSettings.fromEmail ||
@@ -473,7 +475,8 @@ export const sendTestEmail = async (req, res) => {
       to: String(testRecipient).trim(),
       subject: personalizedSubject,
       html: personalizedBody,
-      smtpSettings
+      smtpSettings,
+      brevoApiKey
     });
 
     return res.json({ message: 'Test email dispatched successfully!', result });

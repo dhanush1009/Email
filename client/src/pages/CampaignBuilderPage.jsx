@@ -276,6 +276,11 @@ const CampaignBuilderPage = () => {
       return;
     }
 
+    if (recipientType === 'group' && !selectedGroup) {
+      error('Please select a target contact group before launching.');
+      return;
+    }
+
     if (isScheduled) {
       if (!scheduleDate || !scheduleTime) {
         error('Please choose a schedule date and time.');
@@ -301,7 +306,12 @@ const CampaignBuilderPage = () => {
         setDraftId(campaignId);
       }
 
-      if (isScheduled) {
+      if (recipientType === 'group' && !selectedGroup) {
+      error('Please select a target contact group before launching.');
+      return;
+    }
+
+    if (isScheduled) {
         await campaignService.scheduleCampaign(campaignId, {
           scheduledAt: data.scheduledAt,
           timezone
@@ -580,7 +590,7 @@ const CampaignBuilderPage = () => {
                 <div>
                   <div>All Verified Contacts</div>
                   <div className="text-[11px] font-normal text-slate-400">
-                    Send to {audienceSummary?.recipientType === 'all' ? (audienceSummary.eligibleCount ?? contacts.length) : contacts.length} eligible active contacts
+                    Send to {recipientType === 'all' ? (audienceSummary?.eligible ?? contacts.length) : contacts.length} eligible active contacts
                   </div>
                 </div>
               </label>

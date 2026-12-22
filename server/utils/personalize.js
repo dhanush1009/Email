@@ -13,7 +13,10 @@ const SAFE_CONTACT_KEYS = new Set([
   'category'
 ]);
 
-const resolveVariableValue = (key, contact = {}, campaign = {}, fallback = '', unsubscribeUrl = '') => {
+const resolveVariableValue = (key, rawContact = {}, rawCampaign = {}, fallback = '', unsubscribeUrl = '') => {
+  const contact = rawContact && typeof rawContact.toObject === 'function' ? rawContact.toObject() : (rawContact || {});
+  const campaign = rawCampaign && typeof rawCampaign.toObject === 'function' ? rawCampaign.toObject() : (rawCampaign || {});
+
   if (key === 'unsubscribeUrl') return unsubscribeUrl;
   if (key === 'currentDate') {
     return new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });

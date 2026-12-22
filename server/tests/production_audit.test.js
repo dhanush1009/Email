@@ -21,7 +21,7 @@ import { emailVerificationService } from '../services/emailVerificationService.j
 import { domainHealthService } from '../services/domainHealthService.js';
 import { classifySmtpError, checkAccountQuota, recordProviderError, recordProviderSuccess, emailService } from '../services/emailService.js';
 import { classifyInboundMessage } from '../services/replyMonitorService.js';
-import { closeQueueConnections } from '../jobs/emailQueue.js';
+import { closeQueueConnections, dispatchCampaign, processSingleEmail } from '../jobs/emailQueue.js';
 
 import { connectDB } from '../config/db.js';
 import authRoutes from '../routes/authRoutes.js';
@@ -275,6 +275,47 @@ describe('Email Verification, Domain Health, Quota & Reply Classifiers', () => {
     const live = await domainHealthService.checkDomainHealth('gmail.com');
     assert.equal(live.domain, 'gmail.com');
     assert.ok(Array.isArray(live.recommendations));
+  });
+
+  it('routes Brevo REST API keys cleanly (explicit key and xkeysib- pasted in SMTP pass)', async () => {
+    const origFetch = global.fetch;
+    const calls = [];
+    global.fetch = async (url, opts) => {
+      calls.push({ url, opts, body: opts?.body ? JSON.parse(opts.body) : null });
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({ messageId: '<brevo-test-123@brevo.api>' })
+      };
+    };
+
+    try {
+      const res = await emailService.sendEmail({
+        from: '"MailFlow Sender" <sender@company.test>',
+        to: 'lead@client.test',
+        subject: 'Hello World',
+        html: '<p>Test email</p>',
+        unsubscribeUrl: 'https://app.test/api/unsubscribe/1/2?token=abc',
+        smtpSettings: {
+          host: 'smtp-relay.brevo.com',
+          port: 587,
+          user: 'sender@company.test',
+          pass: 'xkeysib-test-api-key-999',
+          fromEmail: 'sender@company.test'
+        }
+      });
+
+      assert.equal(res.provider, 'Brevo API');
+      assert.equal(res.messageId, '<brevo-test-123@brevo.api>');
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].url, 'https://api.brevo.com/v3/smtp/email');
+      assert.equal(calls[0].opts.headers['api-key'], 'xkeysib-test-api-key-999');
+      assert.equal(calls[0].body.sender.email, 'sender@company.test');
+      assert.equal(calls[0].body.to[0].email, 'lead@client.test');
+      assert.equal(calls[0].body.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
+    } finally {
+      global.fetch = origFetch;
+    }
   });
 });
 
@@ -573,5 +614,69 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
     assert.ok(supp);
     const postUnsubLog = await EmailLog.findById(createdLogId).lean();
     assert.equal(postUnsubLog.nextFollowUpDate, null);
+  });
+
+  it('dispatches campaign, enforces suppression, passes decrypted Brevo/SMTP credentials & updates counters', async (t) => {
+    if (!dbReady) return t.skip('MongoDB unavailable in current environment');
+
+    // Note: alice_${runId}@realestate.test was unsubscribed in previous test, so only bob_${runId}@video.test is eligible
+    const camp2Res = await reqJson('POST', '/api/campaigns', {
+      name: 'Full Pipeline Dispatch Test',
+      senderName: 'User A',
+      senderEmail: userA.email,
+      subject: 'Project for {{firstName}}',
+      body: '<p>Hi {{firstName}}, lets collaborate!</p>'
+    }, tokenA);
+    assert.equal(camp2Res.status, 201);
+    const camp2Id = (camp2Res.json.campaign || camp2Res.json)._id;
+
+    const origSendEmail = emailService.sendEmail;
+    const dispatchedCalls = [];
+    emailService.sendEmail = async (payload) => {
+      dispatchedCalls.push(payload);
+      return {
+        messageId: `<mock-sent-${Date.now()}@mailflow.test>`,
+        accepted: [payload.to],
+        rejected: [],
+        provider: 'MockSMTP'
+      };
+    };
+
+    try {
+      const dispatchRes = await dispatchCampaign(camp2Id);
+      assert.equal(dispatchRes.dispatched, 1, 'Unsubscribed contact must be excluded; 1 eligible contact queued');
+
+      // Wait briefly for in-memory or Redis queue worker to process the 1 job (dev fallback runs via setImmediate)
+      for (let i = 0; i < 30; i++) {
+        const checkCamp = await Campaign.findById(camp2Id).lean();
+        if (checkCamp?.status === 'completed') break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      // If Redis worker isn't running or quota blocked Redis, directly exercise processSingleEmail as fallback check
+      const bobLog = await EmailLog.findOne({ campaignId: camp2Id }).lean();
+      assert.ok(bobLog, 'EmailLog created for eligible contact');
+      if (bobLog.status === 'queued') {
+        await processSingleEmail(camp2Id, bobLog.contactId.toString(), bobLog._id.toString());
+      }
+
+      assert.equal(dispatchedCalls.length, 1);
+      assert.equal(dispatchedCalls[0].to, `bob_${runId}@video.test`);
+      assert.equal(dispatchedCalls[0].brevoApiKey, 'xkeysib-secret-12345');
+      assert.ok(dispatchedCalls[0].unsubscribeUrl.includes('/api/unsubscribe/'));
+      assert.ok(dispatchedCalls[0].html.includes('Hi Bob,'));
+
+      const finalCamp = await Campaign.findById(camp2Id).lean();
+      assert.equal(finalCamp.status, 'completed');
+      assert.equal(finalCamp.deliveredCount, 1);
+      assert.equal(finalCamp.sentCount, 1);
+
+      const finalLog = await EmailLog.findById(bobLog._id).lean();
+      assert.equal(finalLog.status, 'delivered');
+      assert.equal(finalLog.replyStatus, 'Waiting for Reply');
+      assert.ok(finalLog.nextFollowUpDate, '2-day follow-up should be scheduled automatically');
+    } finally {
+      emailService.sendEmail = origSendEmail;
+    }
   });
 });

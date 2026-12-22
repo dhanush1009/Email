@@ -184,18 +184,20 @@ export const updateProfile = async (req, res) => {
 
 export const testSmtp = async (req, res) => {
   try {
-    const { host, port, user: smtpUser, pass } = req.body || {};
-    const dbUser = await User.findById(req.user._id).select('+smtpSettings.pass');
+    const { host, port, user: smtpUser, pass, brevoApiKey: bodyBrevoKey } = req.body || {};
+    const dbUser = await User.findById(req.user._id).select('+smtpSettings.pass +brevoApiKey');
     const savedSmtp = dbUser ? dbUser.getDecryptedSmtpSettings() : {};
+    const savedBrevoKey = dbUser ? dbUser.getDecryptedBrevoApiKey() : '';
 
     const finalHost = String(host || savedSmtp.host || '').trim();
     const finalPort = Number(port || savedSmtp.port || 587);
     const finalUser = String(smtpUser || savedSmtp.user || '').trim();
     const finalPass = typeof pass === 'string' && pass.trim() !== '' ? pass : savedSmtp.pass;
+    const finalBrevoKey = typeof bodyBrevoKey === 'string' && bodyBrevoKey.trim() !== '' ? bodyBrevoKey.trim() : savedBrevoKey;
 
-    if (!finalHost || !finalUser || !finalPass) {
+    if ((!finalHost || !finalUser || !finalPass) && !finalBrevoKey && !(typeof finalPass === 'string' && finalPass.startsWith('xkeysib-'))) {
       return res.status(400).json({
-        message: 'SMTP host, username, and password/app-password are required to verify connection.'
+        message: 'SMTP host, username, and password/app-password (or a Brevo API key) are required to verify connection.'
       });
     }
 
@@ -203,14 +205,17 @@ export const testSmtp = async (req, res) => {
       return res.status(400).json({ message: 'SMTP port must be a valid port number (1-65535).' });
     }
 
-    await emailService.verifyConnection({
-      host: finalHost,
-      port: finalPort,
-      user: finalUser,
-      pass: finalPass
-    });
+    await emailService.verifyConnection(
+      {
+        host: finalHost,
+        port: finalPort,
+        user: finalUser,
+        pass: finalPass
+      },
+      finalBrevoKey
+    );
 
-    return res.json({ message: `SMTP connection verified successfully on ${finalHost}:${finalPort}!` });
+    return res.json({ message: `Mail delivery connection verified successfully${finalBrevoKey && (!finalUser || !finalPass) ? ' via Brevo API' : ` on ${finalHost}:${finalPort}`}!` });
   } catch (err) {
     return res.status(400).json({ message: `SMTP verification failed: ${err.message}` });
   }

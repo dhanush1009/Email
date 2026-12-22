@@ -109,7 +109,7 @@ const ContactsPage = () => {
       setGroups(groupsRes.groups || []);
       if (catStatsRes) setCategoryStats(catStatsRes);
     } catch (err) {
-      console.error('Failed to load contacts:', err);
+      error(err.response?.data?.message || 'Failed to load contacts.');
     } finally {
       setLoading(false);
     }

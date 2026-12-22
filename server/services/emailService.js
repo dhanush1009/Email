@@ -1,5 +1,6 @@
 import nodemailer from 'nodemailer';
 import { decryptSecret } from '../utils/crypto.js';
+import { isValidEmail } from '../utils/validators.js';
 
 let etherealTestAccount = null;
 
@@ -188,21 +189,133 @@ export const getEtherealTransporter = async () => {
   });
 };
 
+const parseFromHeader = (rawFrom = '', fallbackEmail = '', fallbackName = 'MailFlow') => {
+  const trimmed = String(rawFrom || '').trim();
+  const bracketMatch = trimmed.match(/^"?([^"<]+?)"?\s*<\s*([^>\s]+@[^>\s]+)\s*>$/);
+  if (bracketMatch) {
+    return {
+      name: bracketMatch[1].trim() || fallbackName,
+      email: bracketMatch[2].trim()
+    };
+  }
+  if (isValidEmail(trimmed)) {
+    return { name: fallbackName, email: trimmed };
+  }
+  return { name: fallbackName, email: fallbackEmail };
+};
+
+const sendViaBrevoApi = async ({ apiKey, from, to, subject, html, text, replyTo, headers = {} }) => {
+  const parsedSender = parseFromHeader(from, process.env.DEFAULT_FROM_EMAIL || '', process.env.DEFAULT_FROM_NAME || 'MailFlow');
+  if (!parsedSender.email || !isValidEmail(parsedSender.email)) {
+    const senderErr = new Error('A valid sender email (From Email) is required to send via Brevo API.');
+    senderErr.code = 'SMTP_NOT_CONFIGURED';
+    throw senderErr;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const payload = {
+      sender: {
+        name: parsedSender.name || 'MailFlow',
+        email: parsedSender.email
+      },
+      to: [{ email: to }],
+      subject,
+      htmlContent: html || `<p>${String(text || '')}</p>`,
+      textContent: text || undefined,
+      headers: Object.keys(headers).length > 0 ? headers : undefined
+    };
+
+    if (replyTo && isValidEmail(replyTo)) {
+      payload.replyTo = { email: String(replyTo).trim() };
+    }
+
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'accept': 'application/json',
+        'content-type': 'application/json',
+        'api-key': apiKey
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const apiMsg = data?.message || `Brevo API error (${res.status})`;
+      const err = new Error(apiMsg);
+      if (res.status === 401 || res.status === 403) {
+        err.responseCode = 535;
+        err.code = 'EAUTH';
+      } else if (res.status === 429 || res.status >= 500) {
+        err.responseCode = res.status;
+      } else {
+        err.responseCode = 550;
+        err.isBlocked = /invalid_parameter|recipient|bounce|blacklist/i.test(String(data?.code || apiMsg));
+      }
+      throw err;
+    }
+
+    return {
+      messageId: data?.messageId || `<brevo-${Date.now()}@brevo.api>`,
+      accepted: [to],
+      rejected: [],
+      provider: 'Brevo API'
+    };
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      const timeoutErr = new Error('Brevo API request timed out');
+      timeoutErr.code = 'ETIMEDOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 const buildSmtpConfig = (smtpSettings = {}) => {
   const rawUserPass = decryptSecret(smtpSettings.pass || '');
+  const trimmedPass = rawUserPass.trim().replace(/\s+/g, '');
+  const trimmedUser = String(smtpSettings.user || '').trim();
+  let trimmedHost = String(smtpSettings.host || '').trim();
+
+  if (!trimmedHost && trimmedUser.toLowerCase().endsWith('@gmail.com')) {
+    trimmedHost = 'smtp.gmail.com';
+  }
+
+  // Detect Brevo v3 REST API keys (xkeysib-...) pasted into SMTP password box
+  if (trimmedPass.startsWith('xkeysib-')) {
+    return {
+      host: trimmedHost || 'smtp-relay.brevo.com',
+      port: Number(smtpSettings.port) || 587,
+      user: trimmedUser,
+      pass: '',
+      fromEmail: smtpSettings.fromEmail || (isValidEmail(trimmedUser) ? trimmedUser : ''),
+      fromName: smtpSettings.fromName || '',
+      isConfigured: false,
+      isBrevoApiKeyOnly: true,
+      brevoApiKey: trimmedPass,
+      source: 'user'
+    };
+  }
+
   const isCustomConfig =
-    smtpSettings.user &&
-    rawUserPass &&
-    smtpSettings.user !== 'mailflow_demo_login' &&
-    rawUserPass !== 'brevo_demo_key';
+    trimmedUser &&
+    trimmedPass &&
+    trimmedUser !== 'mailflow_demo_login' &&
+    trimmedPass !== 'brevo_demo_key';
 
   if (isCustomConfig) {
     return {
-      host: String(smtpSettings.host || '').trim(),
+      host: trimmedHost,
       port: Number(smtpSettings.port) || 587,
-      user: String(smtpSettings.user).trim(),
-      pass: rawUserPass.trim().replace(/\s+/g, ''),
-      fromEmail: smtpSettings.fromEmail || '',
+      user: trimmedUser,
+      pass: trimmedPass,
+      fromEmail: smtpSettings.fromEmail || (isValidEmail(trimmedUser) ? trimmedUser : ''),
       fromName: smtpSettings.fromName || '',
       isConfigured: true,
       source: 'user'
@@ -380,10 +493,14 @@ export const isEmailBlockedError = (err) => {
 };
 
 export const emailService = {
-  sendEmail: async ({ from, to, subject, html, text, replyTo, unsubscribeUrl, headers = {}, smtpSettings = {} }) => {
+  sendEmail: async ({ from, to, subject, html, text, replyTo, unsubscribeUrl, headers = {}, smtpSettings = {}, brevoApiKey = '' }) => {
     const cleanTo = String(to || '').trim().toLowerCase();
     const cfg = buildSmtpConfig(smtpSettings);
-    const accountKey = cfg.user || 'system-default';
+    const resolvedBrevoKey =
+      decryptSecret(brevoApiKey || '').trim() ||
+      cfg.brevoApiKey ||
+      String(process.env.BREVO_API_KEY || '').trim();
+    const accountKey = cfg.user || cfg.fromEmail || 'system-default';
 
     const quota = checkAccountQuota(accountKey, smtpSettings);
     if (!quota.allowed) {
@@ -394,26 +511,58 @@ export const emailService = {
       throw rateErr;
     }
 
-    const transporter = await createTransporter(smtpSettings);
-
     const listHeaders = {};
     if (unsubscribeUrl) {
       listHeaders['List-Unsubscribe'] = `<${unsubscribeUrl}>`;
       listHeaders['List-Unsubscribe-Post'] = 'List-Unsubscribe=One-Click';
     }
 
+    const mergedHeaders = {
+      'X-Mailer': 'MailFlow-Smart-Automation-Platform',
+      ...listHeaders,
+      ...headers
+    };
+
+    const parsedFrom = parseFromHeader(
+      from,
+      cfg.fromEmail || (isValidEmail(cfg.user) ? cfg.user : 'notifications@mailflow.app'),
+      cfg.fromName || 'MailFlow'
+    );
+    const safeFromHeader = `"${parsedFrom.name}" <${parsedFrom.email}>`;
+
+    // Direct Brevo HTTP API path when configured without SMTP or using an xkeysib REST key
+    if (resolvedBrevoKey && (!cfg.isConfigured || cfg.isBrevoApiKeyOnly)) {
+      try {
+        const brevoRes = await sendViaBrevoApi({
+          apiKey: resolvedBrevoKey,
+          from: safeFromHeader,
+          to: cleanTo,
+          subject,
+          html,
+          text: text || safeHtmlToText(html),
+          replyTo,
+          headers: mergedHeaders
+        });
+        recordProviderSuccess(accountKey);
+        return brevoRes;
+      } catch (brevoErr) {
+        if (!classifySmtpError(brevoErr).isRecipientBlocked) {
+          recordProviderError(accountKey, brevoErr.message);
+        }
+        throw brevoErr;
+      }
+    }
+
+    const transporter = await createTransporter(smtpSettings);
+
     const mailOptions = {
-      from: from || cfg.fromEmail || 'MailFlow <notifications@mailflow.app>',
+      from: safeFromHeader,
       to: cleanTo,
       subject,
       html,
       text: text || safeHtmlToText(html),
       replyTo: replyTo || undefined,
-      headers: {
-        'X-Mailer': 'MailFlow-Smart-Automation-Platform',
-        ...listHeaders,
-        ...headers
-      }
+      headers: mergedHeaders
     };
 
     try {
@@ -443,6 +592,28 @@ export const emailService = {
         provider: quota.profile.name
       };
     } catch (sendErr) {
+      // If cloud host blocks outbound SMTP ports (e.g. ETIMEDOUT / ECONNREFUSED), fall back via HTTPS to Brevo API when key is configured
+      const isNetworkBlocked = ['ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'ESOCKET', 'ENETUNREACH'].includes(sendErr.code);
+      if (isNetworkBlocked && resolvedBrevoKey) {
+        try {
+          console.warn(`[EmailService] SMTP connection blocked (${sendErr.code}); routing through Brevo HTTPS API.`);
+          const brevoRes = await sendViaBrevoApi({
+            apiKey: resolvedBrevoKey,
+            from: safeFromHeader,
+            to: cleanTo,
+            subject,
+            html,
+            text: text || safeHtmlToText(html),
+            replyTo,
+            headers: mergedHeaders
+          });
+          recordProviderSuccess(accountKey);
+          return brevoRes;
+        } catch (fallbackErr) {
+          sendErr = fallbackErr;
+        }
+      }
+
       const classified = classifySmtpError(sendErr);
       if (classified.isRecipientBlocked) {
         sendErr.isBlocked = true;
@@ -454,10 +625,22 @@ export const emailService = {
     }
   },
 
-  verifyConnection: async (smtpSettings) => {
+  verifyConnection: async (smtpSettings, brevoApiKey = '') => {
     const cfg = buildSmtpConfig(smtpSettings);
+    const resolvedBrevoKey = decryptSecret(brevoApiKey || '').trim() || cfg.brevoApiKey || '';
+
+    if (!cfg.isConfigured && resolvedBrevoKey) {
+      const res = await fetch('https://api.brevo.com/v3/account', {
+        headers: { 'api-key': resolvedBrevoKey, 'accept': 'application/json' }
+      });
+      if (!res.ok) {
+        throw new Error('Brevo API key authentication failed.');
+      }
+      return true;
+    }
+
     if (!cfg.isConfigured) {
-      throw new Error('SMTP host, username, and password are required.');
+      throw new Error('SMTP host, username, and password (or Brevo API key) are required.');
     }
     const transporter = await createTransporter(smtpSettings);
     return transporter.verify();

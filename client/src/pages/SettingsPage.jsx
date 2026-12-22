@@ -110,8 +110,10 @@ const SettingsPage = () => {
   };
 
   const handleTestSmtp = async () => {
-    if (!smtpHost.trim() || !smtpUser.trim() || (!smtpPass.trim() && !user?.smtpSettings?.hasPass)) {
-      warning('Please enter SMTP Host, Username, and Password/App Password before testing.');
+    const hasSmtpFields = smtpHost.trim() && smtpUser.trim() && (smtpPass.trim() || user?.smtpSettings?.hasPass);
+    const hasBrevoKey = brevoApiKey.trim() || user?.hasBrevoApiKey;
+    if (!hasSmtpFields && !hasBrevoKey) {
+      warning('Please enter SMTP Host, Username, and Password/App Password (or a Brevo API key) before testing.');
       return;
     }
 
@@ -121,9 +123,10 @@ const SettingsPage = () => {
         host: smtpHost,
         port: Number(smtpPort),
         user: smtpUser,
-        pass: smtpPass
+        pass: smtpPass,
+        brevoApiKey: brevoApiKey.trim() ? brevoApiKey.trim() : undefined
       });
-      success(res.data?.message || 'SMTP credentials verified! Connection successful.');
+      success(res.data?.message || 'Mail connection verified successfully!');
     } catch (err) {
       error(err.response?.data?.message || 'SMTP connection failed. Check host, port and credentials.');
     } finally {

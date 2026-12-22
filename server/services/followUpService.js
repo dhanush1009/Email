@@ -138,6 +138,7 @@ export const followUpService = {
 
         const user = await User.findById(campaign.userId).select('+smtpSettings.pass +brevoApiKey');
         const smtpSettings = user ? user.getDecryptedSmtpSettings() : {};
+        const brevoApiKey = user ? user.getDecryptedBrevoApiKey() : '';
 
         if (contact && !contact.unsubscribeToken) {
           contact.unsubscribeToken = generateSecureToken(24);
@@ -189,7 +190,11 @@ export const followUpService = {
           headers['References'] = log.smtpMessageId;
         }
 
-        const fromAddress = `"${campaign.senderName}" <${campaign.senderEmail}>`;
+        const resolvedSenderEmail =
+          campaign.senderEmail || smtpSettings.fromEmail || smtpSettings.user || user?.email || '';
+        const resolvedSenderName =
+          campaign.senderName || smtpSettings.fromName || user?.name || 'MailFlow';
+        const fromAddress = `"${resolvedSenderName}" <${resolvedSenderEmail}>`;
 
         const sendResult = await emailService.sendEmail({
           from: fromAddress,
@@ -199,7 +204,8 @@ export const followUpService = {
           replyTo: campaign.replyTo || undefined,
           unsubscribeUrl,
           headers,
-          smtpSettings
+          smtpSettings,
+          brevoApiKey
         });
 
         // Verify recipient did not reply while SMTP send was in flight before scheduling next step

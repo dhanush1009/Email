@@ -135,9 +135,10 @@ export const notificationService = {
         try {
           const user = await User.findById(userId).select('+smtpSettings.pass +brevoApiKey');
           const smtpSettings = user ? user.getDecryptedSmtpSettings() : {};
+          const brevoApiKey = user ? user.getDecryptedBrevoApiKey() : '';
           const alertRecipient = user?.email || process.env.SMTP_USER;
 
-          if (alertRecipient && alertRecipient !== recipientEmail && (smtpSettings.user || process.env.SMTP_USER)) {
+          if (alertRecipient && alertRecipient !== recipientEmail && (smtpSettings.user || process.env.SMTP_USER || brevoApiKey)) {
             const safeCampaign = escapeHtml(campaignName);
             const safeEmail = escapeHtml(recipientEmail);
             const safeReason = escapeHtml(reason);
@@ -165,7 +166,8 @@ export const notificationService = {
                 subject: alertSubject,
                 html: alertBody,
                 text: `MailFlow Alert: Delivery to ${recipientEmail} was blocked in "${campaignName}". Reason: ${reason}.`,
-                smtpSettings
+                smtpSettings,
+                brevoApiKey
               })
               .catch((mailErr) => {
                 console.warn('[Notification Engine] Alert email failed:', mailErr.message);

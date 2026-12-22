@@ -147,7 +147,7 @@ try {
   });
 
   let lastRedisLogAt = 0;
-  const handleRedisQuotaOrConnError = (source, err) => {
+  var markRedisUnavailable = (source, err) => {
     const msg = err?.message || String(err || '');
     isRedisAvailable = false;
     lastRedisError = msg;
@@ -169,6 +169,7 @@ try {
       }
     }
   };
+  const handleRedisQuotaOrConnError = markRedisUnavailable;
 
   connection.on('error', (err) => handleRedisQuotaOrConnError('Redis', err));
 
@@ -331,10 +332,25 @@ export const processSingleEmail = async (
     return;
   }
 
-  // Load sender user WITH decrypted SMTP credentials
+  // Load sender user WITH decrypted SMTP & Brevo API credentials
   const user = await User.findById(campaign.userId).select('+smtpSettings.pass +brevoApiKey');
   const smtpSettings = user ? user.getDecryptedSmtpSettings() : {};
+  const brevoApiKey = user ? user.getDecryptedBrevoApiKey() : '';
   const baseUrl = process.env.BASE_URL || 'http://localhost:5000';
+
+  const resolvedSenderEmail =
+    campaign.senderEmail || smtpSettings.fromEmail || smtpSettings.user || user?.email || '';
+  const resolvedSenderName =
+    campaign.senderName || smtpSettings.fromName || user?.name || 'MailFlow';
+
+  if (!resolvedSenderEmail) {
+    await markSuppressedOrBlocked({
+      status: 'failed',
+      replyStatus: 'Email Sent',
+      reason: 'Missing sender From Email in campaign and SMTP settings.'
+    });
+    return;
+  }
 
   const unsubscribeUrl = buildUnsubscribeUrl({ baseUrl, contact, campaign });
   const personalizedSubject = personalizeSubject({ subject: campaign.subject, contact });
@@ -354,7 +370,7 @@ export const processSingleEmail = async (
   });
 
   try {
-    const fromAddress = `"${campaign.senderName}" <${campaign.senderEmail}>`;
+    const fromAddress = `"${resolvedSenderName}" <${resolvedSenderEmail}>`;
 
     const result = await emailService.sendEmail({
       from: fromAddress,
@@ -364,7 +380,8 @@ export const processSingleEmail = async (
       text: rawText,
       replyTo: campaign.replyTo || undefined,
       unsubscribeUrl,
-      smtpSettings
+      smtpSettings,
+      brevoApiKey
     });
 
     claimedLog.status = 'delivered';
@@ -544,18 +561,24 @@ const runInMemoryBatchQueue = async (campaignId, recipientList) => {
 };
 
 /**
- * Atomically dispatch a campaign to BullMQ + Upstash Redis (or dev in-memory fallback in non-production)
+ * Atomically dispatch a campaign to BullMQ + Upstash Redis (or dev/explicit in-memory fallback)
  */
 export const dispatchCampaign = async (
   campaignId,
   { allowedFromStatuses = ['draft', 'scheduled', 'paused', 'failed', 'completed'], onlyQueuedLogs = false } = {}
 ) => {
-  // In production, refuse to run ephemeral in-memory queue when Redis is down
-  if (process.env.NODE_ENV === 'production' && (!isRedisAvailable || !emailQueue)) {
+  const allowInMemoryFallback =
+    process.env.NODE_ENV !== 'production' || process.env.ALLOW_IN_MEMORY_QUEUE_FALLBACK === 'true';
+
+  // In production, refuse to run ephemeral in-memory queue when Redis is down unless explicitly opted in
+  if (!allowInMemoryFallback && (!isRedisAvailable || !emailQueue)) {
     const err = new Error('Redis queue is currently unavailable. Dispatch paused safely; no emails were sent.');
     err.statusCode = 503;
     throw err;
   }
+
+  const prevCampaignDoc = await Campaign.findById(campaignId).select('status sentCount').lean();
+  const rollbackStatus = prevCampaignDoc?.sentCount > 0 ? 'paused' : (prevCampaignDoc?.status === 'scheduled' ? 'scheduled' : 'draft');
 
   const dispatchLockId = generateSecureToken(12);
 
@@ -690,29 +713,50 @@ export const dispatchCampaign = async (
   }
 
   if (isRedisAvailable && emailQueue) {
-    const intervalMs = Math.max(250, Math.floor(1000 / Math.max(1, providerProfile.maxPerSecond)));
-    for (let idx = 0; idx < queuePayloads.length; idx++) {
-      const item = queuePayloads[idx];
-      await emailQueue.add('send-email', item, {
-        jobId: `camp_${item.campaignId}_rec_${item.contactId}_log_${item.logId}`,
-        delay: idx * intervalMs,
-        attempts: 4,
-        backoff: { type: 'exponential', delay: 5000 },
-        removeOnComplete: 500,
-        removeOnFail: 500
-      });
+    try {
+      const intervalMs = Math.max(250, Math.floor(1000 / Math.max(1, providerProfile.maxPerSecond)));
+      for (let idx = 0; idx < queuePayloads.length; idx++) {
+        const item = queuePayloads[idx];
+        await emailQueue.add('send-email', item, {
+          jobId: `camp_${item.campaignId}_rec_${item.contactId}_log_${item.logId}`,
+          delay: idx * intervalMs,
+          attempts: 4,
+          backoff: { type: 'exponential', delay: 5000 },
+          removeOnComplete: 500,
+          removeOnFail: 500
+        });
+      }
+      console.log(`[BullMQ] Enqueued ${queuePayloads.length} jobs for campaign ${campaignId} (${providerProfile.name} spacing: ${intervalMs}ms)`);
+      return { dispatched: queuePayloads.length, queuedMode: 'bullmq-redis' };
+    } catch (enqueueErr) {
+      if (typeof markRedisUnavailable === 'function') {
+        markRedisUnavailable('Enqueue', enqueueErr);
+      }
+
+      if (!allowInMemoryFallback) {
+        await Campaign.findOneAndUpdate(
+          { _id: campaign._id, status: 'processing', dispatchLockId },
+          { $set: { status: rollbackStatus } }
+        ).catch(() => {});
+
+        const queueErr = new Error(
+          `Redis queue unavailable while enqueueing (${enqueueErr.message}). Campaign paused safely without stuck lock.`
+        );
+        queueErr.statusCode = 503;
+        throw queueErr;
+      }
+
+      console.warn(`[BullMQ Enqueue Fallback] Enqueue failed (${enqueueErr.message}); switching to in-memory queue.`);
     }
-    console.log(`[BullMQ] Enqueued ${queuePayloads.length} jobs for campaign ${campaignId} (${providerProfile.name} spacing: ${intervalMs}ms)`);
-    return { dispatched: queuePayloads.length, queuedMode: 'bullmq-redis' };
   }
 
-  // Dev-only fallback
+  // Fallback queue (local dev, or when ALLOW_IN_MEMORY_QUEUE_FALLBACK=true)
   setImmediate(() => {
     runInMemoryBatchQueue(campaignId, queuePayloads);
   });
   return {
     dispatched: queuePayloads.length,
-    queuedMode: 'dev-in-memory',
-    message: 'Dispatched via local development in-memory queue (Redis offline).'
+    queuedMode: 'in-memory-fallback',
+    message: 'Dispatched via in-memory queue (Redis offline).'
   };
 };
