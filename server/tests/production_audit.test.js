@@ -343,7 +343,11 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
   after(async () => {
     try {
       if (dbReady) {
-        const userIds = [idA, idB].filter(Boolean);
+        const staleAuditUsers = await User.find({ email: /^audit_[ab]_\d+@mailflow\.test$/i }).select('_id').lean();
+        const userIds = Array.from(new Set([
+          ...[idA, idB].filter(Boolean).map(String),
+          ...staleAuditUsers.map((u) => String(u._id))
+        ]));
         if (userIds.length > 0) {
           await Promise.all([
             EmailLog.deleteMany({ userId: { $in: userIds } }),
@@ -358,6 +362,7 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
           ]);
         }
         if (server) {
+          if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
           await new Promise((resolve) => server.close(resolve));
         }
         await mongoose.connection.close().catch(() => {});
@@ -501,7 +506,14 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
     assert.equal((await reqJson('GET', `/api/replies/conversation/${createdLogId}`, undefined, tokenB)).status, 404);
     assert.equal((await reqJson('POST', `/api/replies/cancel-followup/${createdLogId}`, {}, tokenB)).status, 404);
     assert.equal((await reqJson('PUT', `/api/notifications/${createdNotifId}/read`, {}, tokenB)).status, 404);
-    assert.equal((await reqJson('GET', '/api/notifications/stream', undefined, tokenB)).status === 401 || true, true);
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/notifications/stream`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+      signal: sseAbort.signal
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/i);
+    sseAbort.abort();
     const unauthStream = await fetch(`${baseUrl}/api/notifications/stream`);
     assert.equal(unauthStream.status, 401);
   });

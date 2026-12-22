@@ -123,11 +123,12 @@ export const recoverUnfinishedQueueJobs = async () => {
 };
 
 // Initialize Redis & BullMQ Worker
+let quotaExceeded = false;
 try {
   const connection = new IORedis(redisUrl, {
     maxRetriesPerRequest: null,
     connectTimeout: 10000,
-    retryStrategy: (times) => Math.min(times * 1500, 15000)
+    retryStrategy: (times) => (quotaExceeded ? null : Math.min(times * 1500, 15000))
   });
   redisClient = connection;
 
@@ -145,12 +146,34 @@ try {
     isRedisAvailable = false;
   });
 
-  connection.on('error', (err) => {
+  let lastRedisLogAt = 0;
+  const handleRedisQuotaOrConnError = (source, err) => {
+    const msg = err?.message || String(err || '');
     isRedisAvailable = false;
-    lastRedisError = err.message;
-  });
+    lastRedisError = msg;
+
+    const now = Date.now();
+    if (now - lastRedisLogAt > 60000) {
+      lastRedisLogAt = now;
+      console.warn(`[BullMQ ${source} Warning]: ${msg}`);
+    }
+
+    if (/max requests limit exceeded|READONLY|NOPERM/i.test(msg)) {
+      quotaExceeded = true;
+      if (queueWorker) {
+        queueWorker.pause(true).catch(() => {});
+        queueWorker.close(true).catch(() => {});
+      }
+      if (redisClient) {
+        try { redisClient.disconnect(false); } catch (_) {}
+      }
+    }
+  };
+
+  connection.on('error', (err) => handleRedisQuotaOrConnError('Redis', err));
 
   emailQueue = new Queue('mailflow-bulk-email-queue', { connection });
+  emailQueue.on('error', (err) => handleRedisQuotaOrConnError('Queue', err));
 
   queueWorker = new Worker(
     'mailflow-bulk-email-queue',
@@ -163,12 +186,16 @@ try {
     {
       connection,
       concurrency: 3,
+      drainDelay: 60, // Low idle polling overhead (~1/min instead of ~12/min) for Upstash free-tier quota
+      stalledInterval: 300000, // Check stalled jobs every 5 minutes to stay well under 500k req/month
       limiter: {
         max: 5, // Conservative global limiter per second (provider profile further enforces per-account quotas)
         duration: 1000
       }
     }
   );
+
+  queueWorker.on('error', (err) => handleRedisQuotaOrConnError('Worker', err));
 
   queueWorker.on('failed', (job, err) => {
     console.error(`[BullMQ Worker Job Failed] ${job?.id}:`, err.message);
