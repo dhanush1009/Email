@@ -146,7 +146,9 @@ export const recoverUnfinishedQueueJobs = async () => {
 try {
   const connection = new IORedis(redisUrl, {
     maxRetriesPerRequest: null,
+    enableReadyCheck: false,
     connectTimeout: 10000,
+    ...(redisUrl.startsWith('rediss://') ? { tls: {} } : {}),
     retryStrategy: (times) => (quotaExceeded || isShuttingDown ? null : Math.min(times * 1500, 15000))
   });
   redisClient = connection;
@@ -221,7 +223,7 @@ try {
         {
           connection,
           concurrency: 3,
-          drainDelay: 60, // Low idle polling overhead (~1/min instead of ~12/min) for Upstash free-tier quota
+          drainDelay: 120, // Low idle polling overhead (~1 per 2 min) to preserve Upstash free-tier quota
           stalledInterval: 300000, // Check stalled jobs every 5 minutes to stay well under 500k req/month
           limiter: {
             max: 5, // Conservative global limiter per second (provider profile further enforces per-account quotas)

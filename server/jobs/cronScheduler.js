@@ -1,5 +1,6 @@
 import cron from 'node-cron';
 import Campaign from '../models/Campaign.js';
+import EmailLog from '../models/EmailLog.js';
 import ScheduledJob from '../models/ScheduledJob.js';
 import User from '../models/User.js';
 import { dispatchCampaign, getRedisClient } from './emailQueue.js';
@@ -46,10 +47,12 @@ const withDistributedLock = async (lockKey, ttlMs, fn) => {
   } finally {
     if (acquiredRedisLock && redis) {
       try {
-        const current = await redis.get(lockKey);
-        if (current === lockValue) {
-          await redis.del(lockKey);
-        }
+        await redis.eval(
+          "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+          1,
+          lockKey,
+          lockValue
+        );
       } catch {}
     }
   }
@@ -78,15 +81,21 @@ export const initScheduler = () => {
     }
   })();
 
-  // Every 30 seconds: scheduled campaigns & follow-ups with in-process guard + Redis/Mongo atomic locks
+  // Every 30 seconds: scheduled campaigns & due follow-ups (only acquires Redis lock when follow-ups are actually due)
   cron.schedule('*/30 * * * * *', async () => {
     if (isSchedulerRunning) return;
     isSchedulerRunning = true;
     try {
       await checkAndExecuteScheduledJobs();
-      await withDistributedLock('mailflow:lock:followups', 25000, async () => {
-        await followUpService.processDueFollowUps();
+      const hasDueFollowUp = await EmailLog.exists({
+        replyStatus: { $in: ['Waiting for Reply', 'Follow-up Scheduled'] },
+        nextFollowUpDate: { $lte: new Date() }
       });
+      if (hasDueFollowUp) {
+        await withDistributedLock('mailflow:lock:followups', 25000, async () => {
+          await followUpService.processDueFollowUps();
+        });
+      }
     } catch (e) {
       console.error('[Scheduler Cron Error]:', e.message);
     } finally {
@@ -95,26 +104,30 @@ export const initScheduler = () => {
     }
   });
 
-  // Every 60 seconds: IMAP reply monitoring across active accounts
-  cron.schedule('* * * * *', async () => {
+  // Every 2 minutes: IMAP reply monitoring across active accounts (low Redis overhead)
+  cron.schedule('*/2 * * * *', async () => {
     if (isMailboxSyncRunning) return;
     isMailboxSyncRunning = true;
     try {
-      await withDistributedLock('mailflow:lock:imap_sync', 55000, async () => {
-        const users = await User.find({}).select('email smtpSettings imapSettings +smtpSettings.pass +imapSettings.pass');
-        for (const u of users) {
-          try {
-            const imap = u.getDecryptedImapSettings();
-            const hasCreds = (imap.user && imap.pass && imap.user !== 'mailflow_demo_login') ||
-                             (process.env.SMTP_USER && process.env.SMTP_PASS);
-            if (hasCreds) {
-              await replyMonitorService.checkUserMailbox(u._id);
-            }
-          } catch (mailErr) {
-            console.warn(`[Mailbox Monitor Cron Warning for ${u.email}]:`, mailErr.message);
-          }
-        }
+      const users = await User.find({}).select('email smtpSettings imapSettings +smtpSettings.pass +imapSettings.pass');
+      const imapUsers = users.filter((u) => {
+        const imap = u.getDecryptedImapSettings();
+        return (
+          (imap.user && imap.pass && imap.user !== 'mailflow_demo_login') ||
+          (process.env.SMTP_USER && process.env.SMTP_PASS)
+        );
       });
+      if (imapUsers.length > 0) {
+        await withDistributedLock('mailflow:lock:imap_sync', 110000, async () => {
+          for (const u of imapUsers) {
+            try {
+              await replyMonitorService.checkUserMailbox(u._id);
+            } catch (mailErr) {
+              console.warn(`[Mailbox Monitor Cron Warning for ${u.email}]:`, mailErr.message);
+            }
+          }
+        });
+      }
     } catch (err) {
       console.error('[Mailbox Monitor Cron Error]:', err.message);
     } finally {
