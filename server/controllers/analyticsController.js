@@ -240,6 +240,9 @@ export const getCampaignAnalytics = async (req, res) => {
         humanOpened: humanOpenedCount,
         botSuspected: botEventsCount,
         failed: totalFailed,
+        queued: counts.queued,
+        sending: counts.sending,
+        pending: counts.queued + counts.sending,
         deliveryRate,
         openRate,
         estimatedHumanOpenRate

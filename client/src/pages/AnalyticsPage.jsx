@@ -101,7 +101,17 @@ const AnalyticsPage = () => {
   }, [activeCampaignId, statusFilter, searchRecipient, page]);
 
   const stats = analytics?.stats;
-  const currentCampaign = campaigns.find(c => (c._id || c.id) === activeCampaignId);
+  const currentCampaign = analytics?.campaign || campaigns.find(c => (c._id || c.id) === activeCampaignId);
+
+  useEffect(() => {
+    if (!activeCampaignId) return;
+    if ((stats?.pending || 0) > 0 || currentCampaign?.status === 'processing') {
+      const poll = setInterval(() => {
+        loadCampaignAnalytics(page);
+      }, 5000);
+      return () => clearInterval(poll);
+    }
+  }, [activeCampaignId, stats?.pending, currentCampaign?.status, page]);
 
   return (
     <div className="space-y-6">
@@ -145,6 +155,17 @@ const AnalyticsPage = () => {
           </button>
         </div>
       </div>
+
+      {((stats?.pending || 0) > 0 || currentCampaign?.status === 'processing') && (
+        <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 font-semibold">
+            <Clock className="w-4 h-4 text-blue-600 animate-pulse" />
+            <span>
+              Sending in progress: {stats?.pending ?? 0} recipient(s) currently queued or connecting to mail server (auto-refreshing every 5s)...
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* KPI Stats Grid (Requirement 11: Clear distinction between sent, accepted, delivered, and opened) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">

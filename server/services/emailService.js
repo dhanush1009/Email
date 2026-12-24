@@ -361,12 +361,19 @@ export const createTransporter = async (smtpSettings = {}) => {
 
   let transporter;
   if (cfg.host.includes('@') || cfg.host.toLowerCase().includes('gmail') || cfg.user.toLowerCase().endsWith('@gmail.com')) {
+    const gmailPort = Number(cfg.port) || 587;
     transporter = nodemailer.createTransport({
-      service: 'gmail',
+      host: 'smtp.gmail.com',
+      port: gmailPort,
+      secure: gmailPort === 465,
+      family: 4, // Force IPv4 so Linux/Render containers do not hang 120s on unreachable IPv6
       pool: true,
       maxConnections: profile.maxConnections,
       rateDelta: 1000,
       rateLimit: profile.maxPerSecond,
+      connectionTimeout: 12000,
+      greetingTimeout: 12000,
+      socketTimeout: 20000,
       auth: { user: cfg.user, pass: cfg.pass },
       tls: {
         rejectUnauthorized: !allowInsecureTls
@@ -377,10 +384,14 @@ export const createTransporter = async (smtpSettings = {}) => {
       host: cfg.host || 'smtp-relay.brevo.com',
       port: cfg.port,
       secure: cfg.port === 465,
+      family: 4,
       pool: true,
       maxConnections: profile.maxConnections,
       rateDelta: 1000,
       rateLimit: profile.maxPerSecond,
+      connectionTimeout: 12000,
+      greetingTimeout: 12000,
+      socketTimeout: 20000,
       auth: { user: cfg.user, pass: cfg.pass },
       tls: {
         rejectUnauthorized: !allowInsecureTls
@@ -625,7 +636,9 @@ export const emailService = {
       };
     } catch (sendErr) {
       // If cloud host blocks outbound SMTP ports (e.g. ETIMEDOUT / ECONNREFUSED), fall back via HTTPS to Brevo API when key is configured
-      const isNetworkBlocked = ['ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'ESOCKET', 'ENETUNREACH'].includes(sendErr.code);
+      const isNetworkBlocked =
+        /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ESOCKET|ENETUNREACH|EAI_AGAIN/i.test(String(sendErr.code || '')) ||
+        /connection timeout|timed out|socket/i.test(String(sendErr.message || ''));
       if (isNetworkBlocked && resolvedBrevoKey) {
         try {
           console.warn(`[EmailService] SMTP connection blocked (${sendErr.code}); routing through Brevo HTTPS API.`);
