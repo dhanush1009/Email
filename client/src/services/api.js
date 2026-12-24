@@ -31,10 +31,35 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// Response interceptor: sync 401 expiry cleanly with AuthContext
+const SENSITIVE_LOG_KEYS = /token|password|pass|secret|apikey|authorization/i;
+
+const sanitizeForConsole = (value, depth = 0) => {
+  if (depth > 3 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const preview = value.slice(0, 5).map((item) => sanitizeForConsole(item, depth + 1));
+    return value.length > 5 ? [...preview, `...(${value.length - 5} more)`] : preview;
+  }
+  const clean = {};
+  for (const [k, v] of Object.entries(value)) {
+    clean[k] = SENSITIVE_LOG_KEYS.test(k) ? '[REDACTED]' : sanitizeForConsole(v, depth + 1);
+  }
+  return clean;
+};
+
+// Response interceptor: log API responses safely to Console & sync 401 expiry with AuthContext
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const method = String(response.config?.method || 'GET').toUpperCase();
+    const url = response.config?.url || '';
+    console.log(`[API ${method} ${response.status}] ${url}`, sanitizeForConsole(response.data));
+    return response;
+  },
   (error) => {
+    const method = String(error.config?.method || 'GET').toUpperCase();
+    const url = error.config?.url || '';
+    const status = error.response?.status || 'ERR';
+    console.error(`[API ${method} ${status}] ${url}`, sanitizeForConsole(error.response?.data || error.message));
+
     if (error.response && error.response.status === 401) {
       const isAuthRoute =
         window.location.pathname.startsWith('/login') ||

@@ -635,13 +635,40 @@ export const emailService = {
         provider: quota.profile.name
       };
     } catch (sendErr) {
-      // If cloud host blocks outbound SMTP ports (e.g. ETIMEDOUT / ECONNREFUSED), fall back via HTTPS to Brevo API when key is configured
-      const isNetworkBlocked =
-        /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ESOCKET|ENETUNREACH|EAI_AGAIN/i.test(String(sendErr.code || '')) ||
-        /connection timeout|timed out|socket/i.test(String(sendErr.message || ''));
-      if (isNetworkBlocked && resolvedBrevoKey) {
+      // If cloud host blocks outbound SMTP ports (e.g. ETIMEDOUT / ECONNREFUSED), try SSL 465 for Gmail or Brevo HTTPS API
+      let activeErr = sendErr;
+      const isNetworkBlocked = (errObj) =>
+        /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ESOCKET|ENETUNREACH|EAI_AGAIN/i.test(String(errObj?.code || '')) ||
+        /connection timeout|timed out|socket/i.test(String(errObj?.message || ''));
+
+      const currentCfg = buildSmtpConfig(smtpSettings);
+      const isGmail587 =
+        currentCfg.isConfigured &&
+        Number(currentCfg.port || 587) === 587 &&
+        (String(currentCfg.host || '').toLowerCase().includes('gmail') ||
+          String(currentCfg.user || '').toLowerCase().endsWith('@gmail.com'));
+
+      if (isNetworkBlocked(activeErr) && isGmail587) {
         try {
-          console.warn(`[EmailService] SMTP connection blocked (${sendErr.code}); routing through Brevo HTTPS API.`);
+          console.warn('[EmailService] Gmail port 587 timed out; retrying via SSL port 465.');
+          const sslTransporter = await createTransporter({ ...smtpSettings, port: 465 });
+          const info465 = await sslTransporter.sendMail(mailOptions);
+          recordProviderSuccess(accountKey);
+          return {
+            messageId: info465.messageId,
+            accepted: info465.accepted || [cleanTo],
+            rejected: info465.rejected || [],
+            previewUrl: nodemailer.getTestMessageUrl(info465),
+            provider: quota.profile.name
+          };
+        } catch (err465) {
+          activeErr = err465;
+        }
+      }
+
+      if (isNetworkBlocked(activeErr) && resolvedBrevoKey) {
+        try {
+          console.warn(`[EmailService] SMTP connection blocked (${activeErr.code}); routing through Brevo HTTPS API.`);
           const brevoRes = await sendViaBrevoApi({
             apiKey: resolvedBrevoKey,
             from: safeFromHeader,
@@ -655,18 +682,18 @@ export const emailService = {
           recordProviderSuccess(accountKey);
           return brevoRes;
         } catch (fallbackErr) {
-          sendErr = fallbackErr;
+          activeErr = fallbackErr;
         }
       }
 
-      const classified = classifySmtpError(sendErr);
+      const classified = classifySmtpError(activeErr);
       if (classified.isRecipientBlocked) {
-        sendErr.isBlocked = true;
+        activeErr.isBlocked = true;
       } else {
         // Track provider/auth/connection errors for circuit breaker (do NOT trip on bad recipient email)
-        recordProviderError(accountKey, sendErr.message);
+        recordProviderError(accountKey, activeErr.message);
       }
-      throw sendErr;
+      throw activeErr;
     }
   },
 
