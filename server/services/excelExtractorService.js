@@ -132,7 +132,7 @@ export const excelExtractorService = {
       };
     });
 
-    return { contacts, allHeaders, ignoredColumns, emailCol, nameCol, companyCol };
+    return { contacts, allHeaders, ignoredColumns, emailCol, nameCol, firstNameCol, companyCol };
   },
 
   /**

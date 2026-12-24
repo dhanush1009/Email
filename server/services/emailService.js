@@ -407,7 +407,14 @@ const safeHtmlToText = (html = '') => {
  */
 export const classifySmtpError = (err) => {
   if (!err) {
-    return { classification: 'transient', retryable: true, isRecipientBlocked: false, isAuthError: false, retryAfterMs: 30000 };
+    return {
+      classification: 'transient',
+      retryable: true,
+      isRecipientBlocked: false,
+      isAuthError: false,
+      isSenderLimit: false,
+      retryAfterMs: 30000
+    };
   }
 
   const msg = String(err.message || '').toLowerCase();
@@ -428,7 +435,29 @@ export const classifySmtpError = (err) => {
       retryable: false,
       isRecipientBlocked: false,
       isAuthError: true,
+      isSenderLimit: false,
       retryAfterMs: 0
+    };
+  }
+
+  // Sender-account daily/hourly sending quota exhausted (e.g. Gmail 550-5.4.5 Daily user sending limit exceeded)
+  const isSenderLimit =
+    combined.includes('5.4.5') ||
+    combined.includes('daily user sending limit') ||
+    combined.includes('daily sending quota') ||
+    combined.includes('sending limit exceeded') ||
+    combined.includes('exceeded your daily limit') ||
+    combined.includes('unusual sending activity') ||
+    combined.includes('relay limit');
+
+  if (isSenderLimit) {
+    return {
+      classification: 'transient',
+      retryable: false,
+      isRecipientBlocked: false,
+      isAuthError: false,
+      isSenderLimit: true,
+      retryAfterMs: 3600000
     };
   }
 
@@ -448,6 +477,7 @@ export const classifySmtpError = (err) => {
       retryable: true,
       isRecipientBlocked: false,
       isAuthError: false,
+      isSenderLimit: false,
       retryAfterMs: 30000
     };
   }
@@ -475,6 +505,7 @@ export const classifySmtpError = (err) => {
       retryable: false,
       isRecipientBlocked: true,
       isAuthError: false,
+      isSenderLimit: false,
       retryAfterMs: 0
     };
   }
@@ -484,6 +515,7 @@ export const classifySmtpError = (err) => {
     retryable: !code.startsWith('5'),
     isRecipientBlocked: false,
     isAuthError: false,
+    isSenderLimit: false,
     retryAfterMs: code.startsWith('5') ? 0 : 30000
   };
 };

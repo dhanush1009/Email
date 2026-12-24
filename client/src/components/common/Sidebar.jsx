@@ -22,8 +22,7 @@ import {
 const navItems = [
   { name: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
   { name: 'Contacts', path: '/contacts', icon: Users },
-  { name: 'Email Verification', path: '/email-verification', icon: ShieldCheck },
-  { name: 'Smart Excel Import', path: '/smart-import', icon: FileSpreadsheet },
+  { name: 'Smart Import & Verify', path: '/email-verification', icon: ShieldCheck },
   { name: 'Campaigns', path: '/campaigns', icon: Send },
   { name: 'Create Campaign', path: '/campaigns/new', icon: PlusCircle, highlight: true },
   { name: 'Reply Tracking', path: '/reply-tracking', icon: MessageSquareReply },

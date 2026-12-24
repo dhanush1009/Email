@@ -31,6 +31,11 @@ export const contactService = {
     return res.data;
   },
 
+  reactivateContacts: async (ids) => {
+    const res = await api.post('/contacts/reactivate', { ids });
+    return res.data;
+  },
+
   importContacts: async (formData) => {
     const res = await api.post('/contacts/import', formData, {
       headers: {

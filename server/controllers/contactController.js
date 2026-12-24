@@ -1,6 +1,7 @@
 import Contact from '../models/Contact.js';
 import ContactGroup from '../models/ContactGroup.js';
 import ImportBatch from '../models/ImportBatch.js';
+import SuppressionEntry from '../models/SuppressionEntry.js';
 import * as XLSX from 'xlsx';
 import csvParser from 'csv-parser';
 import { Readable } from 'stream';
@@ -79,6 +80,23 @@ export const createContact = async (req, res) => {
     }
 
     const assignedCategory = category || group || 'General';
+    let finalGroupName = typeof group === 'string' ? group.trim() : '';
+
+    if (finalGroupName) {
+      let existingGroup = await ContactGroup.findOne({
+        userId: req.user._id,
+        name: { $regex: new RegExp(`^${escapeRegex(finalGroupName)}$`, 'i') }
+      });
+      if (!existingGroup) {
+        existingGroup = await ContactGroup.create({
+          userId: req.user._id,
+          name: finalGroupName,
+          description: '',
+          contactCount: 0
+        });
+      }
+      finalGroupName = existingGroup.name;
+    }
 
     const contact = await Contact.create({
       userId: req.user._id,
@@ -89,17 +107,20 @@ export const createContact = async (req, res) => {
       companyName: company || '',
       jobTitle: jobTitle || '',
       phone: phone || '',
-      group: group || assignedCategory,
+      group: finalGroupName,
       category: assignedCategory,
       tags: Array.isArray(tags) ? tags : [],
       customFields: customFields || {}
     });
 
-    if (group) {
-      await ContactGroup.findOneAndUpdate(
-        { userId: req.user._id, name: group },
-        { $inc: { contactCount: 1 } },
-        { upsert: true }
+    if (finalGroupName) {
+      const exactCount = await Contact.countDocuments({
+        userId: req.user._id,
+        group: { $regex: new RegExp(`^${escapeRegex(finalGroupName)}$`, 'i') }
+      });
+      await ContactGroup.updateOne(
+        { userId: req.user._id, name: finalGroupName },
+        { $set: { contactCount: exactCount } }
       );
     }
 
@@ -134,16 +155,25 @@ export const updateContact = async (req, res) => {
     }
     if (jobTitle !== undefined) contact.jobTitle = jobTitle;
     if (phone !== undefined) contact.phone = phone;
+    const previousGroup = contact.group || '';
     if (group !== undefined) {
-      const trimmedGroup = typeof group === 'string' ? group.trim() : '';
-      contact.group = trimmedGroup;
+      let trimmedGroup = typeof group === 'string' ? group.trim() : '';
       if (trimmedGroup) {
-        await ContactGroup.findOneAndUpdate(
-          { userId: req.user._id, name: trimmedGroup },
-          { $setOnInsert: { description: '' } },
-          { upsert: true }
-        );
+        let groupDoc = await ContactGroup.findOne({
+          userId: req.user._id,
+          name: { $regex: new RegExp(`^${escapeRegex(trimmedGroup)}$`, 'i') }
+        });
+        if (!groupDoc) {
+          groupDoc = await ContactGroup.create({
+            userId: req.user._id,
+            name: trimmedGroup,
+            description: '',
+            contactCount: 0
+          });
+        }
+        trimmedGroup = groupDoc.name;
       }
+      contact.group = trimmedGroup;
     }
     if (category !== undefined) contact.category = category;
     if (tags !== undefined) contact.tags = tags;
@@ -151,6 +181,20 @@ export const updateContact = async (req, res) => {
     if (req.body.isUnsubscribed !== undefined) contact.isUnsubscribed = req.body.isUnsubscribed;
 
     await contact.save();
+
+    if (group !== undefined) {
+      const groupsToSync = [previousGroup, contact.group].filter(Boolean);
+      for (const grpName of new Set(groupsToSync)) {
+        const cnt = await Contact.countDocuments({
+          userId: req.user._id,
+          group: { $regex: new RegExp(`^${escapeRegex(grpName)}$`, 'i') }
+        });
+        await ContactGroup.updateOne(
+          { userId: req.user._id, name: { $regex: new RegExp(`^${escapeRegex(grpName)}$`, 'i') } },
+          { $set: { contactCount: cnt } }
+        );
+      }
+    }
     return res.json(contact);
   } catch (err) {
     return res.status(500).json({ message: err.message });
@@ -597,5 +641,48 @@ export const getImportHistory = async (req, res) => {
     return res.json({ batches, total, page: safePage, limit: safeLimit });
   } catch (err) {
     return res.status(500).json({ message: safeErrorMessage(err, 'Failed to fetch import history.') });
+  }
+};
+
+export const reactivateContacts = async (req, res) => {
+  try {
+    const { ids } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ message: 'No contact IDs provided.' });
+    }
+    const validIds = ids.map(String).filter((id) => isValidObjectId(id));
+    if (validIds.length === 0) {
+      return res.status(400).json({ message: 'No valid contact IDs provided.' });
+    }
+
+    const contactsToReset = await Contact.find({ _id: { $in: validIds }, userId: req.user._id })
+      .select('email')
+      .lean();
+    if (contactsToReset.length === 0) {
+      return res.status(404).json({ message: 'No matching contacts found.' });
+    }
+
+    const emails = contactsToReset.map((c) => String(c.email || '').toLowerCase().trim()).filter(Boolean);
+
+    const updateRes = await Contact.updateMany(
+      { _id: { $in: validIds }, userId: req.user._id },
+      { $set: { isBlocked: false, isBounced: false, bounceReason: '', blockedReason: '' } }
+    );
+
+    if (emails.length > 0) {
+      await SuppressionEntry.deleteMany({
+        userId: req.user._id,
+        scope: 'user',
+        reason: { $ne: 'unsubscribe' },
+        email: { $in: emails }
+      });
+    }
+
+    return res.json({
+      message: `Reactivated ${updateRes.modifiedCount || contactsToReset.length} contact(s) for sending.`,
+      reactivatedCount: updateRes.modifiedCount || 0
+    });
+  } catch (err) {
+    return res.status(500).json({ message: safeErrorMessage(err, 'Failed to reactivate contacts.') });
   }
 };

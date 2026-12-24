@@ -138,6 +138,17 @@ const startServer = async () => {
       console.log(`[MailFlow Server] Server running on http://localhost:${PORT}`);
       console.log(`[MailFlow Client] Serving on http://localhost:5173 (dev) or http://localhost:${PORT} (prod)`);
     });
+
+    httpServer.on('error', (listenErr) => {
+      if (listenErr.code === 'EADDRINUSE') {
+        console.error(
+          `[MailFlow Server Error] Port ${PORT} is already in use by another application. Stop that process or set PORT=5001 in server/.env and BACKEND_PORT=5001 for the dev proxy.`
+        );
+      } else {
+        console.error('[MailFlow Server Error]:', listenErr.message);
+      }
+      process.exit(1);
+    });
   } catch (err) {
     console.error('[MailFlow Server Init Failed]:', err.message);
     process.exit(1);

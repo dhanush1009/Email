@@ -24,11 +24,14 @@ import {
   Unlock,
   Eye,
   Info,
-  Trash2
+  Trash2,
+  Tag,
+  Edit2
 } from 'lucide-react';
 import { verificationService } from '../services/verificationService';
 import { contactService } from '../services/contactService';
 import { useNotification } from '../context/NotificationContext';
+import { isValidEmail } from '../utils/validators';
 import confetti from 'canvas-confetti';
 
 const EmailVerificationPage = () => {
@@ -52,11 +55,21 @@ const EmailVerificationPage = () => {
   const [includeRisky, setIncludeRisky] = useState(false);
   const [includeCatchAll, setIncludeCatchAll] = useState(false);
 
+  // Category selection (isolates Real Estate, Video Editing, or Custom lists)
+  const [selectedCategory, setSelectedCategory] = useState('Real Estate');
+  const [customCategory, setCustomCategory] = useState('');
+  const [isCustomCategory, setIsCustomCategory] = useState(false);
+  const activeCategory = isCustomCategory ? (customCategory.trim() || 'General') : selectedCategory;
+
   // Group Assignment
   const [groups, setGroups] = useState([]);
   const [selectedGroup, setSelectedGroup] = useState('');
   const [newGroupName, setNewGroupName] = useState('');
   const [isCreatingNewGroup, setIsCreatingNewGroup] = useState(false);
+
+  // Inline Row Editing
+  const [editingRowId, setEditingRowId] = useState(null);
+  const [editForm, setEditForm] = useState({ name: '', email: '', company: '' });
 
   // Table Filters & Search
   const [searchQuery, setSearchQuery] = useState('');
@@ -294,8 +307,9 @@ const EmailVerificationPage = () => {
     try {
       const res = await verificationService.confirmImport({
         contacts: selectedContacts,
-        group: targetGroup,
-        filename: file?.name || 'Verified Spreadsheet',
+        group: targetGroup || activeCategory,
+        category: activeCategory,
+        filename: file?.name || 'Smart Verified Spreadsheet',
         includeRoleBased,
         includeRisky,
         includeCatchAll
@@ -340,7 +354,65 @@ const EmailVerificationPage = () => {
     setIncludeRoleBased(false);
     setIncludeRisky(false);
     setIncludeCatchAll(false);
+    setEditingRowId(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  // Inline Row Edit & Delete Handlers
+  const handleStartEdit = (row) => {
+    setEditingRowId(row.id);
+    setEditForm({
+      name: row.name || '',
+      email: row.email || '',
+      company: row.company || ''
+    });
+  };
+
+  const handleSaveEdit = (rowId) => {
+    const trimmedEmail = editForm.email.trim().toLowerCase();
+    const validSyntax = isValidEmail(trimmedEmail);
+
+    setResults((prev) =>
+      prev.map((r) => {
+        if (r.id !== rowId) return r;
+        let nextStatus = r.status;
+        let nextReason = r.reason;
+        if (!validSyntax) {
+          nextStatus = 'Invalid';
+          nextReason = 'Invalid email syntax';
+        } else if (trimmedEmail !== String(r.email || '').toLowerCase() && r.status === 'Invalid') {
+          nextStatus = 'Unknown';
+          nextReason = 'Edited email — syntax valid, mailbox unverified';
+        }
+        return {
+          ...r,
+          name: editForm.name.trim(),
+          email: trimmedEmail || editForm.email.trim(),
+          company: editForm.company.trim(),
+          syntax: validSyntax ? 'valid' : 'invalid',
+          status: nextStatus,
+          reason: nextReason
+        };
+      })
+    );
+
+    if (!validSyntax) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(rowId);
+        return next;
+      });
+    }
+    setEditingRowId(null);
+  };
+
+  const handleDeleteRow = (rowId) => {
+    setResults((prev) => prev.filter((r) => r.id !== rowId));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(rowId);
+      return next;
+    });
   };
 
   // Filtered Results
@@ -584,10 +656,10 @@ const EmailVerificationPage = () => {
             </div>
             <div>
               <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
-                Email Validation & Spam Risk Detection
+                Smart Excel Import & Email Verification
               </h1>
               <p className="text-xs sm:text-sm text-slate-500">
-                Multi-layer verification engine: Syntax audit, domain existence, MX records, disposable filtering, and spam trap protection.
+                Upload Excel/CSV by category with smart Name/Email/Company column mapping and multi-level mailbox verification before import.
               </p>
             </div>
           </div>
@@ -604,6 +676,82 @@ const EmailVerificationPage = () => {
           </button>
         )}
       </div>
+
+      {/* Category Selection Section */}
+      {!file && (
+        <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-card space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                <Tag className="w-4 h-4 text-brand-600" />
+                Step 1: Select Target Email Category for this File
+              </span>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Contacts imported from this spreadsheet are organized strictly under this category and never mixed with other lists.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 font-medium">Selected Category:</span>
+              <span className="text-xs font-extrabold px-3 py-1 rounded-xl bg-brand-50 text-brand-700 border border-brand-200 shadow-xs">
+                {activeCategory}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => { setSelectedCategory('Real Estate'); setIsCustomCategory(false); }}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+                !isCustomCategory && selectedCategory === 'Real Estate'
+                  ? 'bg-purple-600 text-white shadow-md shadow-purple-500/20 ring-2 ring-purple-600/20'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
+            >
+              <span>Real Estate</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => { setSelectedCategory('Video Editing'); setIsCustomCategory(false); }}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+                !isCustomCategory && selectedCategory === 'Video Editing'
+                  ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/20 ring-2 ring-indigo-600/20'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
+            >
+              <span>Video Editing</span>
+            </button>
+
+            {!isCustomCategory ? (
+              <button
+                type="button"
+                onClick={() => setIsCustomCategory(true)}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors"
+              >
+                + Custom Category
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  placeholder="e.g. E-Commerce, SaaS, Marketing"
+                  value={customCategory}
+                  onChange={(e) => setCustomCategory(e.target.value)}
+                  className="px-3 py-1.5 text-xs bg-white border border-brand-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20 w-48"
+                />
+                <button
+                  type="button"
+                  onClick={() => setIsCustomCategory(false)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Upload Dropzone Section */}
       {!file && (
@@ -769,9 +917,23 @@ const EmailVerificationPage = () => {
                 <FileSpreadsheet className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-sm font-bold text-slate-900">{analysisResult.filename}</h3>
-                <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500">
-                  <span>Detected Columns: Name, Email, Company</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-slate-900">{analysisResult.filename}</h3>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200">
+                    Category: {activeCategory}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-500">
+                  <span>Detected Columns:</span>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-brand-50 text-brand-700 border border-brand-200 font-bold">
+                    Email: {analysisResult.detectedColumns?.emailCol || 'Auto-Detected'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-accent-50 text-accent-700 border border-accent-200 font-bold">
+                    Name: {analysisResult.detectedColumns?.nameCol || (analysisResult.detectedColumns?.firstNameCol ? 'Combined First+Last' : 'Auto-Detected')}
+                  </span>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-100 text-slate-700 border border-slate-200 font-bold">
+                    Company: {analysisResult.detectedColumns?.companyCol || 'Auto-Detected'}
+                  </span>
                   {analysisResult.ignoredColumns?.length > 0 && (
                     <span className="text-slate-400">
                       (Ignored: {analysisResult.ignoredColumns.join(', ')})
@@ -1119,32 +1281,34 @@ const EmailVerificationPage = () => {
                     <th className="py-2.5 px-3">Mailbox</th>
                     <th className="py-2.5 px-3">Final Status</th>
                     <th className="py-2.5 px-3">Reason</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs">
                   {filteredResults.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="py-8 text-center text-slate-400">
+                      <td colSpan={11} className="py-8 text-center text-slate-400">
                         No verification records match your filter criteria.
                       </td>
                     </tr>
                   ) : (
                     filteredResults.map((row, idx) => {
                       const isChecked = selectedIds.has(row.id);
+                      const isEditing = editingRowId === row.id;
                       const isSelectable = row.status !== 'Invalid' && row.status !== 'Duplicate';
 
                       return (
                         <tr
                           key={row.id || idx}
-                          onClick={() => isSelectable && handleToggleRow(row.id, row.status)}
-                          className={`hover:bg-slate-50/80 transition-colors cursor-pointer ${
+                          onClick={() => !isEditing && isSelectable && handleToggleRow(row.id, row.status)}
+                          className={`hover:bg-slate-50/80 transition-colors ${!isEditing ? 'cursor-pointer' : ''} ${
                             isChecked ? 'bg-brand-50/30' : ''
                           } ${row.status === 'Invalid' ? 'bg-rose-50/20 opacity-75' : ''}`}
                         >
                           <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
                             <input
                               type="checkbox"
-                              disabled={!isSelectable}
+                              disabled={!isSelectable || isEditing}
                               checked={isChecked}
                               onChange={() => handleToggleRow(row.id, row.status)}
                               className="rounded border-slate-300 text-brand-600 focus:ring-brand-500 disabled:opacity-30"
@@ -1156,21 +1320,51 @@ const EmailVerificationPage = () => {
                           </td>
 
                           {/* Email Address */}
-                          <td className="py-2.5 px-3 font-mono font-medium">
-                            <span className={row.status === 'Invalid' ? 'text-rose-600 line-through' : 'text-slate-900 font-semibold'}>
-                              {row.email}
-                            </span>
+                          <td className="py-2.5 px-3 font-mono font-medium" onClick={(e) => isEditing && e.stopPropagation()}>
+                            {isEditing ? (
+                              <input
+                                type="email"
+                                value={editForm.email}
+                                onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                                className="px-2 py-1 text-xs border border-brand-300 rounded focus:outline-none w-44"
+                              />
+                            ) : (
+                              <span className={row.status === 'Invalid' ? 'text-rose-600 line-through' : 'text-slate-900 font-semibold'}>
+                                {row.email}
+                              </span>
+                            )}
                           </td>
 
                           {/* Contact Name & Company */}
-                          <td className="py-2.5 px-3 text-slate-600">
-                            <div className="font-semibold text-slate-800">
-                              {row.name || <span className="text-slate-300 italic font-normal">No Name</span>}
-                            </div>
-                            {row.company && (
-                              <div className="text-[10px] text-slate-400 truncate max-w-[120px]">
-                                {row.company}
+                          <td className="py-2.5 px-3 text-slate-600" onClick={(e) => isEditing && e.stopPropagation()}>
+                            {isEditing ? (
+                              <div className="space-y-1">
+                                <input
+                                  type="text"
+                                  placeholder="Contact Name"
+                                  value={editForm.name}
+                                  onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                                  className="px-2 py-1 text-xs border border-brand-300 rounded focus:outline-none w-36 block"
+                                />
+                                <input
+                                  type="text"
+                                  placeholder="Company"
+                                  value={editForm.company}
+                                  onChange={(e) => setEditForm({ ...editForm, company: e.target.value })}
+                                  className="px-2 py-1 text-[11px] border border-slate-300 rounded focus:outline-none w-36 block"
+                                />
                               </div>
+                            ) : (
+                              <>
+                                <div className="font-semibold text-slate-800">
+                                  {row.name || <span className="text-slate-300 italic font-normal">No Name</span>}
+                                </div>
+                                {row.company && (
+                                  <div className="text-[10px] text-slate-400 truncate max-w-[120px]">
+                                    {row.company}
+                                  </div>
+                                )}
+                              </>
                             )}
                           </td>
 
@@ -1202,6 +1396,49 @@ const EmailVerificationPage = () => {
                           {/* Verification Reason */}
                           <td className="py-2.5 px-3 text-slate-600 max-w-xs truncate" title={row.reason}>
                             <span className="text-[11px]">{row.reason}</span>
+                          </td>
+
+                          {/* Inline Row Actions */}
+                          <td className="py-2.5 px-3 text-right" onClick={(e) => e.stopPropagation()}>
+                            {isEditing ? (
+                              <div className="flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveEdit(row.id)}
+                                  className="p-1 rounded bg-emerald-100 text-emerald-700 hover:bg-emerald-200"
+                                  title="Save row"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingRowId(null)}
+                                  className="p-1 rounded bg-slate-100 text-slate-600 hover:bg-slate-200"
+                                  title="Cancel"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEdit(row)}
+                                  className="p-1 rounded text-slate-400 hover:text-brand-600 hover:bg-brand-50"
+                                  title="Edit contact"
+                                >
+                                  <Edit2 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRow(row.id)}
+                                  className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                  title="Remove row"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
                           </td>
                         </tr>
                       );

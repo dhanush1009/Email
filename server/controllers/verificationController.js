@@ -14,7 +14,15 @@ export const analyzeAndVerifyFile = async (req, res) => {
     }
 
     const filename = req.file.originalname;
-    const { contacts: rawContacts, allHeaders, ignoredColumns } = await excelExtractorService.extractRawContacts({
+    const {
+      contacts: rawContacts,
+      allHeaders,
+      ignoredColumns,
+      emailCol,
+      nameCol,
+      firstNameCol,
+      companyCol
+    } = await excelExtractorService.extractRawContacts({
       buffer: req.file.buffer,
       filename
     });
@@ -33,6 +41,12 @@ export const analyzeAndVerifyFile = async (req, res) => {
       totalRows: rawContacts.length,
       allHeaders,
       ignoredColumns,
+      detectedColumns: {
+        emailCol,
+        nameCol,
+        firstNameCol,
+        companyCol
+      },
       summary: verification.summary,
       results: verification.results
     });
@@ -44,8 +58,15 @@ export const analyzeAndVerifyFile = async (req, res) => {
 
 export const confirmVerifiedImport = async (req, res) => {
   try {
-    const { contacts, group = '', category = '', filename = 'Verified Import', includeRoleBased = false, includeRisky = false } =
-      req.body;
+    const {
+      contacts,
+      group = '',
+      category = '',
+      filename = 'Verified Import',
+      includeRoleBased = false,
+      includeRisky = false,
+      includeCatchAll = false
+    } = req.body;
 
     if (!Array.isArray(contacts) || contacts.length === 0) {
       return res.status(400).json({ message: 'No contacts selected for import.' });
@@ -100,9 +121,15 @@ export const confirmVerifiedImport = async (req, res) => {
         continue;
       }
 
-      if ((item.status === 'Catch-All' || item.status === 'Unknown') && !item.selected) {
+      if (item.status === 'Catch-All' && !includeCatchAll && !item.selected) {
         skippedCount++;
-        skippedDetails.push({ email, reason: `${item.status} address not explicitly selected` });
+        skippedDetails.push({ email, reason: 'Catch-All address not approved or selected' });
+        continue;
+      }
+
+      if (item.status === 'Unknown' && !item.selected) {
+        skippedCount++;
+        skippedDetails.push({ email, reason: 'Unknown address not explicitly selected' });
         continue;
       }
 

@@ -2,6 +2,7 @@ import Campaign from '../models/Campaign.js';
 import Contact from '../models/Contact.js';
 import EmailLog from '../models/EmailLog.js';
 import ScheduledJob from '../models/ScheduledJob.js';
+import SuppressionEntry from '../models/SuppressionEntry.js';
 import User from '../models/User.js';
 import { dispatchCampaign } from '../jobs/emailQueue.js';
 import { emailService } from '../services/emailService.js';
@@ -71,6 +72,7 @@ export const createCampaign = async (req, res) => {
       body,
       recipientType,
       group,
+      category,
       scheduledAt,
       timezone,
       status,
@@ -114,8 +116,9 @@ export const createCampaign = async (req, res) => {
       replyTo: replyTo ? sanitizeHeaderValue(replyTo) : '',
       subject: sanitizeHeaderValue(subject),
       body: sanitizeEmailHtml(String(body)),
-      recipientType: ['all', 'group', 'csv'].includes(recipientType) ? recipientType : 'all',
+      recipientType: ['all', 'group', 'category', 'csv'].includes(recipientType) ? recipientType : 'all',
       group: group ? String(group).trim() : '',
+      category: category ? String(category).trim() : '',
       scheduledAt: parsedSchedule,
       timezone: timezone ? String(timezone).trim() : 'UTC',
       status: initialStatus,
@@ -162,6 +165,7 @@ export const updateCampaign = async (req, res) => {
       body,
       recipientType,
       group,
+      category,
       scheduledAt,
       timezone,
       followUpConfig
@@ -184,10 +188,11 @@ export const updateCampaign = async (req, res) => {
     if (replyTo !== undefined) campaign.replyTo = sanitizeHeaderValue(replyTo);
     if (subject !== undefined) campaign.subject = sanitizeHeaderValue(subject);
     if (body !== undefined) campaign.body = sanitizeEmailHtml(String(body));
-    if (recipientType !== undefined && ['all', 'group', 'csv'].includes(recipientType)) {
+    if (recipientType !== undefined && ['all', 'group', 'category', 'csv'].includes(recipientType)) {
       campaign.recipientType = recipientType;
     }
     if (group !== undefined) campaign.group = String(group || '').trim();
+    if (category !== undefined) campaign.category = String(category || '').trim();
     if (timezone !== undefined) campaign.timezone = String(timezone || 'UTC').trim();
     if (followUpConfig && typeof followUpConfig === 'object') {
       campaign.followUpConfig = {
@@ -244,15 +249,26 @@ export const deleteCampaign = async (req, res) => {
 
 export const getAudienceSummary = async (req, res) => {
   try {
-    const { recipientType = 'all', group = '' } = req.query;
+    const { recipientType = 'all', group = '', category = '' } = req.query;
     const userId = req.user._id;
 
     const baseQuery = { userId };
-    if (recipientType === 'group' && group) {
-      baseQuery.group = String(group).trim();
+    if (recipientType === 'group' && String(group).trim()) {
+      baseQuery.group = { $regex: new RegExp(`^${escapeRegex(String(group).trim())}$`, 'i') };
+    } else if (recipientType === 'category' && String(category).trim()) {
+      baseQuery.category = { $regex: new RegExp(`^${escapeRegex(String(category).trim())}$`, 'i') };
     }
 
-    const [total, unsubscribed, bounced, blocked, invalid, risky, verifiedValid, eligible] =
+    const baseEligibleQuery = {
+      ...baseQuery,
+      isUnsubscribed: false,
+      isBounced: false,
+      isBlocked: { $ne: true },
+      globalSuppressed: { $ne: true },
+      verificationStatus: { $nin: ['Invalid', 'Risky'] }
+    };
+
+    const [total, unsubscribed, bounced, blocked, invalid, risky, verifiedValid, candidateDocs] =
       await Promise.all([
         Contact.countDocuments(baseQuery),
         Contact.countDocuments({ ...baseQuery, isUnsubscribed: true }),
@@ -261,17 +277,28 @@ export const getAudienceSummary = async (req, res) => {
         Contact.countDocuments({ ...baseQuery, verificationStatus: 'Invalid', isUnsubscribed: false, isBounced: false }),
         Contact.countDocuments({ ...baseQuery, verificationStatus: 'Risky', isUnsubscribed: false, isBounced: false }),
         Contact.countDocuments({ ...baseQuery, verificationStatus: 'Valid', isUnsubscribed: false, isBounced: false }),
-        Contact.countDocuments({
-          ...baseQuery,
-          isUnsubscribed: false,
-          isBounced: false,
-          isBlocked: { $ne: true },
-          globalSuppressed: { $ne: true },
-          verificationStatus: { $nin: ['Invalid', 'Risky'] }
-        })
+        Contact.find(baseEligibleQuery).select('email').lean()
       ]);
 
+    const candidateEmails = candidateDocs.map((c) => String(c.email || '').toLowerCase().trim()).filter(Boolean);
+    let suppressedCount = 0;
+    if (candidateEmails.length > 0) {
+      const suppDocs = await SuppressionEntry.find({
+        email: { $in: candidateEmails },
+        $or: [{ scope: 'global' }, { scope: 'user', userId }]
+      })
+        .select('email')
+        .lean();
+      const suppSet = new Set(suppDocs.map((s) => String(s.email || '').toLowerCase().trim()));
+      suppressedCount = candidateEmails.filter((e) => suppSet.has(e)).length;
+    }
+
+    const eligible = Math.max(0, candidateDocs.length - suppressedCount);
+
     return res.json({
+      recipientType,
+      group: String(group || '').trim(),
+      category: String(category || '').trim(),
       total,
       eligible,
       verifiedValid,
@@ -280,7 +307,8 @@ export const getAudienceSummary = async (req, res) => {
         bounced,
         blocked,
         invalid,
-        risky
+        risky,
+        suppressed: suppressedCount
       }
     });
   } catch (err) {
@@ -497,6 +525,54 @@ export const resendFailed = async (req, res) => {
       return res.status(409).json({ message: 'Campaign is currently processing.' });
     }
 
+    // Recover any valid leads mistakenly flagged 'blocked' by a sender-account quota error (e.g. Gmail 550-5.4.5)
+    const senderLimitPattern = /5\.4\.5|daily .*sending limit|sending quota|quota exceeded/i;
+    const falseBlockedLogs = await EmailLog.find({
+      campaignId: campaign._id,
+      userId: req.user._id,
+      status: 'blocked',
+      blockedReason: senderLimitPattern
+    })
+      .select('_id contactId recipientEmail')
+      .lean();
+
+    let unblockedCount = 0;
+    if (falseBlockedLogs.length > 0) {
+      const unblockIds = falseBlockedLogs.map((l) => l._id);
+      const contactIds = falseBlockedLogs.map((l) => l.contactId).filter(Boolean);
+      const emails = falseBlockedLogs.map((l) => String(l.recipientEmail || '').toLowerCase().trim()).filter(Boolean);
+
+      const unblockedLogsRes = await EmailLog.updateMany(
+        { _id: { $in: unblockIds }, userId: req.user._id },
+        {
+          $set: {
+            status: 'queued',
+            isBlocked: false,
+            blockedReason: '',
+            errorMessage: '',
+            errorClassification: 'none',
+            replyStatus: 'Email Sent'
+          }
+        }
+      );
+      unblockedCount = unblockedLogsRes.modifiedCount || 0;
+
+      if (contactIds.length > 0) {
+        await Contact.updateMany(
+          { _id: { $in: contactIds }, userId: req.user._id, bounceReason: senderLimitPattern },
+          { $set: { isBlocked: false, isBounced: false, bounceReason: '' } }
+        );
+      }
+      if (emails.length > 0) {
+        await SuppressionEntry.deleteMany({
+          userId: req.user._id,
+          email: { $in: emails },
+          sourceMethod: 'smtp_bounce',
+          details: senderLimitPattern
+        });
+      }
+    }
+
     const resetResult = await EmailLog.updateMany(
       {
         campaignId: campaign._id,
@@ -509,13 +585,16 @@ export const resendFailed = async (req, res) => {
       }
     );
 
-    const resetCount = resetResult.modifiedCount || 0;
+    const resetCount = (resetResult.modifiedCount || 0) + unblockedCount;
     if (resetCount === 0) {
       return res.json({ message: 'No retryable failed recipients found for this campaign.' });
     }
 
     await Campaign.findByIdAndUpdate(campaign._id, {
-      $set: { failedCount: Math.max(0, (campaign.failedCount || 0) - resetCount) }
+      $set: {
+        failedCount: Math.max(0, (campaign.failedCount || 0) - resetCount),
+        blockedCount: Math.max(0, (campaign.blockedCount || 0) - unblockedCount)
+      }
     });
 
     const dispatchRes = await dispatchCampaign(campaign._id, {

@@ -17,7 +17,11 @@ import {
   HelpCircle,
   Clock,
   Repeat,
-  ShieldCheck
+  ShieldCheck,
+  FolderPlus,
+  Plus,
+  Tag,
+  Check
 } from 'lucide-react';
 import PersonalizationTagDropdown from '../components/campaign/PersonalizationTagDropdown';
 import LivePreviewModal from '../components/campaign/LivePreviewModal';
@@ -49,8 +53,15 @@ const CampaignBuilderPage = () => {
   const [replyTo, setReplyTo] = useState('');
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
-  const [recipientType, setRecipientType] = useState('all'); // 'all' | 'group' | 'csv'
+  const [recipientType, setRecipientType] = useState('all'); // 'all' | 'group' | 'category' | 'csv'
   const [selectedGroup, setSelectedGroup] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('');
+  const [categoryOptions, setCategoryOptions] = useState([]);
+  const [groupContacts, setGroupContacts] = useState([]);
+  const [loadingAudience, setLoadingAudience] = useState(false);
+  const [showGroupPicker, setShowGroupPicker] = useState(false);
+  const [pickerSelectedIds, setPickerSelectedIds] = useState(new Set());
+  const [addingToGroup, setAddingToGroup] = useState(false);
   const [attachments, setAttachments] = useState([]);
 
   // Scheduling State
@@ -83,12 +94,16 @@ const CampaignBuilderPage = () => {
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const [contactsRes, groupsRes] = await Promise.all([
-          contactService.getContacts({ limit: 100 }),
-          contactService.getGroups()
+        const [contactsRes, groupsRes, catStatsRes] = await Promise.all([
+          contactService.getContacts({ limit: 200 }),
+          contactService.getGroups(),
+          contactService.getCategoryStats().catch(() => null)
         ]);
         setContacts(contactsRes.contacts || []);
         setGroups(groupsRes.groups || []);
+        if (catStatsRes?.categoryCounts) {
+          setCategoryOptions(Object.entries(catStatsRes.categoryCounts));
+        }
 
         if (editId) {
           const camp = await campaignService.getCampaign(editId);
@@ -102,6 +117,7 @@ const CampaignBuilderPage = () => {
             setBody(camp.body || '');
             setRecipientType(camp.recipientType || 'all');
             setSelectedGroup(camp.group || '');
+            setSelectedCategory(camp.category || '');
             if (camp.scheduledAt) {
               setIsScheduled(true);
               const d = new Date(camp.scheduledAt);
@@ -198,6 +214,7 @@ const CampaignBuilderPage = () => {
       body: body.trim(),
       recipientType,
       group: recipientType === 'group' ? selectedGroup : undefined,
+      category: recipientType === 'category' ? selectedCategory : undefined,
       scheduledAt,
       timezone,
       status,
@@ -210,20 +227,57 @@ const CampaignBuilderPage = () => {
     };
   };
 
-  useEffect(() => {
-    let active = true;
-    const fetchAudience = async () => {
-      try {
-        const res = await campaignService.getAudienceSummary({
+  const refreshAudienceState = async () => {
+    setLoadingAudience(true);
+    try {
+      const [summaryRes, segmentContactsRes] = await Promise.all([
+        campaignService.getAudienceSummary({
           recipientType,
-          group: recipientType === 'group' ? selectedGroup : undefined
-        });
-        if (active) setAudienceSummary(res);
-      } catch (_) {}
-    };
-    fetchAudience();
-    return () => { active = false; };
-  }, [recipientType, selectedGroup]);
+          group: recipientType === 'group' ? selectedGroup : undefined,
+          category: recipientType === 'category' ? selectedCategory : undefined
+        }),
+        recipientType === 'group' && selectedGroup
+          ? contactService.getContacts({ group: selectedGroup, limit: 200 })
+          : recipientType === 'category' && selectedCategory
+          ? contactService.getContacts({ category: selectedCategory, limit: 200 })
+          : Promise.resolve({ contacts: [] })
+      ]);
+      setAudienceSummary(summaryRes);
+      setGroupContacts(segmentContactsRes.contacts || []);
+    } catch (_) {
+    } finally {
+      setLoadingAudience(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshAudienceState();
+  }, [recipientType, selectedGroup, selectedCategory]);
+
+  const handleAssignPickerToGroup = async () => {
+    if (!selectedGroup || pickerSelectedIds.size === 0) return;
+    setAddingToGroup(true);
+    try {
+      const res = await contactService.assignContactsToGroup({
+        contactIds: Array.from(pickerSelectedIds),
+        groupName: selectedGroup
+      });
+      success(res.message || `Added ${pickerSelectedIds.size} contact(s) to "${selectedGroup}".`);
+      setPickerSelectedIds(new Set());
+      setShowGroupPicker(false);
+      const [contactsRes, groupsRes] = await Promise.all([
+        contactService.getContacts({ limit: 200 }),
+        contactService.getGroups()
+      ]);
+      setContacts(contactsRes.contacts || []);
+      setGroups(groupsRes.groups || []);
+      await refreshAudienceState();
+    } catch (err) {
+      error(err.response?.data?.message || 'Failed to add contacts to group.');
+    } finally {
+      setAddingToGroup(false);
+    }
+  };
 
   // Save Draft
   const handleSaveDraft = async () => {
@@ -280,6 +334,18 @@ const CampaignBuilderPage = () => {
       error('Please select a target contact group before launching.');
       return;
     }
+    if (recipientType === 'category' && !selectedCategory) {
+      error('Please select a target contact category before launching.');
+      return;
+    }
+    if (audienceSummary && audienceSummary.eligible === 0) {
+      error(
+        recipientType === 'group'
+          ? `Group "${selectedGroup}" has 0 eligible contacts. Add contacts to this group first before sending.`
+          : 'No eligible active contacts found for this audience.'
+      );
+      return;
+    }
 
     if (isScheduled) {
       if (!scheduleDate || !scheduleTime) {
@@ -306,21 +372,20 @@ const CampaignBuilderPage = () => {
         setDraftId(campaignId);
       }
 
-      if (recipientType === 'group' && !selectedGroup) {
-      error('Please select a target contact group before launching.');
-      return;
-    }
-
-    if (isScheduled) {
+      if (isScheduled) {
         await campaignService.scheduleCampaign(campaignId, {
           scheduledAt: data.scheduledAt,
           timezone
         });
         success('Campaign scheduled successfully! View in the Scheduler Calendar.');
       } else {
-        await campaignService.sendCampaign(campaignId);
+        const sendRes = await campaignService.sendCampaign(campaignId);
+        if (!sendRes?.dispatched) {
+          error(sendRes?.message || 'No eligible emails matched the selected audience. No mails were sent.');
+          return;
+        }
         confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
-        success('Campaign dispatched to queue worker! Delivering emails with dynamic personalizations...');
+        success(`Campaign dispatched to ${sendRes.dispatched} recipient(s)! Delivering emails with dynamic personalizations...`);
       }
 
       navigate('/campaigns');
@@ -611,25 +676,216 @@ const CampaignBuilderPage = () => {
                   </div>
                 </div>
               </label>
+
+              <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer transition-colors text-xs font-semibold text-slate-800">
+                <input
+                  type="radio"
+                  name="recipientType"
+                  value="category"
+                  checked={recipientType === 'category'}
+                  onChange={() => setRecipientType('category')}
+                  className="text-brand-600 focus:ring-brand-500"
+                />
+                <div>
+                  <div>Filter by Category</div>
+                  <div className="text-[11px] font-normal text-slate-400">
+                    Send to a dedicated category (e.g. Real Estate, Video Editing)
+                  </div>
+                </div>
+              </label>
             </div>
 
             {recipientType === 'group' && (
-              <div>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Select Group
+                  </label>
+                  <select
+                    value={selectedGroup}
+                    onChange={(e) => {
+                      setSelectedGroup(e.target.value);
+                      setPickerSelectedIds(new Set());
+                    }}
+                    className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20"
+                  >
+                    <option value="">-- Choose a group --</option>
+                    {groups.map((g) => (
+                      <option key={g._id || g.name} value={g.name}>
+                        {g.name} ({g.contactCount ?? 0} {g.contactCount === 1 ? 'contact' : 'contacts'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {selectedGroup && (
+                  <div
+                    className={`p-3 rounded-xl border text-xs space-y-2 ${
+                      audienceSummary?.eligible > 0
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold">
+                        {loadingAudience
+                          ? 'Checking group recipients...'
+                          : audienceSummary?.eligible > 0
+                          ? `Ready: ${audienceSummary.eligible} eligible contact(s) in "${selectedGroup}"`
+                          : `0 eligible emails in group "${selectedGroup}"`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowGroupPicker((prev) => !prev)}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-brand-700 hover:bg-brand-50 font-semibold text-[11px] inline-flex items-center gap-1 shrink-0"
+                      >
+                        <FolderPlus className="w-3 h-3" />
+                        <span>{showGroupPicker ? 'Hide Picker' : '+ Add Emails to Group'}</span>
+                      </button>
+                    </div>
+
+                    {groupContacts.length > 0 && (
+                      <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto pt-1">
+                        {groupContacts.slice(0, 12).map((c) => (
+                          <span
+                            key={c._id || c.email}
+                            className="px-2 py-0.5 rounded-md bg-white/90 border border-slate-200 text-[10px] font-mono text-slate-700"
+                          >
+                            {c.email}
+                          </span>
+                        ))}
+                        {groupContacts.length > 12 && (
+                          <span className="text-[10px] text-slate-500 px-1 py-0.5">
+                            +{groupContacts.length - 12} more
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {audienceSummary && audienceSummary.total > (audienceSummary.eligible || 0) && (() => {
+                      const ex = audienceSummary.excluded || {};
+                      const parts = [
+                        ex.unsubscribed ? `${ex.unsubscribed} unsubscribed` : null,
+                        ex.bounced ? `${ex.bounced} bounced` : null,
+                        ex.blocked ? `${ex.blocked} blocked` : null,
+                        ex.invalid ? `${ex.invalid} invalid` : null,
+                        ex.risky ? `${ex.risky} risky` : null,
+                        ex.suppressed ? `${ex.suppressed} suppressed` : null
+                      ].filter(Boolean);
+                      const recoverableIds = groupContacts
+                        .filter((c) => (c.isBounced || c.isBlocked) && !c.isUnsubscribed)
+                        .map((c) => c._id || c.id);
+
+                      return (
+                        <div className="text-[10px] space-y-1.5 opacity-95">
+                          <p>
+                            {audienceSummary.total - audienceSummary.eligible} contact(s) skipped
+                            {parts.length > 0 ? `: ${parts.join(', ')}.` : '.'}
+                          </p>
+                          {recoverableIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await contactService.reactivateContacts(recoverableIds);
+                                  success(`Reactivated ${recoverableIds.length} contact(s) in "${selectedGroup}".`);
+                                  await refreshAudienceState();
+                                } catch (err) {
+                                  error(err.response?.data?.message || 'Failed to reactivate contacts.');
+                                }
+                              }}
+                              className="px-2 py-1 rounded-md bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 font-semibold"
+                            >
+                              Clear Bounce/Block & Reactivate ({recoverableIds.length})
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {showGroupPicker && (
+                      <div className="mt-2 pt-2 border-t border-slate-200/80 space-y-2">
+                        <div className="text-[11px] font-semibold text-slate-700">
+                          Select contacts below to add them into "{selectedGroup}":
+                        </div>
+                        <div className="max-h-40 overflow-y-auto bg-white border border-slate-200 rounded-lg divide-y divide-slate-100">
+                          {contacts
+                            .filter((c) => String(c.group || '').trim().toLowerCase() !== selectedGroup.trim().toLowerCase())
+                            .map((c) => {
+                              const cid = c._id || c.id;
+                              const checked = pickerSelectedIds.has(cid);
+                              return (
+                                <label
+                                  key={cid}
+                                  className="flex items-center justify-between px-2.5 py-1.5 text-[11px] cursor-pointer hover:bg-slate-50"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => {
+                                        setPickerSelectedIds((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(cid)) next.delete(cid);
+                                          else next.add(cid);
+                                          return next;
+                                        });
+                                      }}
+                                      className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                                    />
+                                    <span className="font-mono text-slate-800 truncate">{c.email}</span>
+                                  </div>
+                                  <span className="text-[10px] text-slate-400 shrink-0 ml-2">
+                                    {c.group ? `Group: ${c.group}` : c.category || 'Unassigned'}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={addingToGroup || pickerSelectedIds.size === 0}
+                          onClick={handleAssignPickerToGroup}
+                          className="w-full py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[11px] font-bold disabled:opacity-40 flex items-center justify-center gap-1"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>
+                            {addingToGroup
+                              ? 'Adding to group...'
+                              : `Add ${pickerSelectedIds.size} Selected to "${selectedGroup}"`}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {recipientType === 'category' && (
+              <div className="space-y-2">
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Select Group
+                  Select Category
                 </label>
                 <select
-                  value={selectedGroup}
-                  onChange={(e) => setSelectedGroup(e.target.value)}
+                  value={selectedCategory}
+                  onChange={(e) => setSelectedCategory(e.target.value)}
                   className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-500/20"
                 >
-                  <option value="">-- Choose a group --</option>
-                  {groups.map((g) => (
-                    <option key={g._id || g.name} value={g.name}>
-                      {g.name}
+                  <option value="">-- Choose a category --</option>
+                  {categoryOptions.map(([cat, count]) => (
+                    <option key={cat} value={cat}>
+                      {cat} ({count} contacts)
                     </option>
                   ))}
                 </select>
+                {selectedCategory && (
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                    {loadingAudience
+                      ? 'Checking category contacts...'
+                      : `${audienceSummary?.eligible ?? 0} eligible contact(s) in category "${selectedCategory}"`}
+                  </div>
+                )}
               </div>
             )}
           </div>

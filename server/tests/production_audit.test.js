@@ -226,6 +226,14 @@ describe('Email Verification, Domain Health, Quota & Reply Classifiers', () => {
     assert.equal(rate421.classification, 'transient');
     assert.equal(rate421.retryable, true);
 
+    const gmailDaily550 = classifySmtpError({
+      responseCode: 550,
+      response: 'Data command failed: 550-5.4.5 Daily user sending limit exceeded.'
+    });
+    assert.equal(gmailDaily550.isSenderLimit, true);
+    assert.equal(gmailDaily550.isRecipientBlocked, false);
+    assert.equal(gmailDaily550.retryable, false);
+
     const acctKey = `test_quota_${Date.now()}`;
     const q1 = checkAccountQuota(acctKey, { provider: 'gmail', perMinuteLimit: 1 });
     assert.equal(q1.allowed, true);
@@ -675,6 +683,56 @@ describe('End-to-End HTTP API Security, IDOR, Tracking & Suppression Integration
       assert.equal(finalLog.status, 'delivered');
       assert.equal(finalLog.replyStatus, 'Waiting for Reply');
       assert.ok(finalLog.nextFollowUpDate, '2-day follow-up should be scheduled automatically');
+
+      // Group filter dispatch (case-insensitive 'real' matches contact in 'Real' group + empty group fails cleanly with 400)
+      const cGroup = await reqJson('POST', '/api/contacts', {
+        firstName: 'Maya',
+        email: `maya_${runId}@realgroup.test`,
+        category: 'Real Estate',
+        group: 'Real'
+      }, tokenA);
+      assert.equal(cGroup.status, 201);
+
+      const audienceReal = await reqJson('GET', '/api/campaigns/audience-summary?recipientType=group&group=real', undefined, tokenA);
+      assert.equal(audienceReal.status, 200);
+      assert.equal(audienceReal.json.eligible, 1);
+
+      const emptyGroupCamp = await reqJson('POST', '/api/campaigns', {
+        name: 'Empty Group Check',
+        senderName: 'User A',
+        senderEmail: userA.email,
+        subject: 'Group Test',
+        body: '<p>Hello</p>',
+        recipientType: 'group',
+        group: 'nonexistent_empty_group'
+      }, tokenA);
+      assert.equal(emptyGroupCamp.status, 201);
+      const emptyCampId = (emptyGroupCamp.json.campaign || emptyGroupCamp.json)._id;
+      await assert.rejects(() => dispatchCampaign(emptyCampId), (err) => err.statusCode === 400);
+      const revertedCamp = await Campaign.findById(emptyCampId).lean();
+      assert.equal(revertedCamp.status, 'draft');
+
+      // Reactivate bounced/blocked contact endpoint restores eligibility
+      await Contact.findByIdAndUpdate(cGroup.json._id, {
+        isBounced: true,
+        isBlocked: true,
+        bounceReason: '550-5.4.5 Daily limit'
+      });
+      await SuppressionEntry.create({
+        email: `maya_${runId}@realgroup.test`,
+        scope: 'user',
+        userId: idA,
+        reason: 'hard_bounce',
+        sourceMethod: 'smtp_bounce',
+        details: '550-5.4.5 Daily limit'
+      });
+      const audBefore = await reqJson('GET', '/api/campaigns/audience-summary?recipientType=group&group=real', undefined, tokenA);
+      assert.equal(audBefore.json.eligible, 0);
+
+      const reactRes = await reqJson('POST', '/api/contacts/reactivate', { ids: [cGroup.json._id] }, tokenA);
+      assert.equal(reactRes.status, 200);
+      const audAfter = await reqJson('GET', '/api/campaigns/audience-summary?recipientType=group&group=real', undefined, tokenA);
+      assert.equal(audAfter.json.eligible, 1);
     } finally {
       emailService.sendEmail = origSendEmail;
     }

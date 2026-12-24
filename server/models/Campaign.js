@@ -48,10 +48,14 @@ const campaignSchema = new mongoose.Schema(
     },
     recipientType: {
       type: String,
-      enum: ['all', 'group', 'csv'],
+      enum: ['all', 'group', 'category', 'csv'],
       default: 'all'
     },
     group: {
+      type: String,
+      default: ''
+    },
+    category: {
       type: String,
       default: ''
     },

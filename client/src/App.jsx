@@ -21,7 +21,6 @@ import HistoryPage from './pages/HistoryPage';
 import SettingsPage from './pages/SettingsPage';
 import ReplyTrackingPage from './pages/ReplyTrackingPage';
 import FollowUpAutomationPage from './pages/FollowUpAutomationPage';
-import SmartExcelImportPage from './pages/SmartExcelImportPage';
 import EmailVerificationPage from './pages/EmailVerificationPage';
 
 class AppErrorBoundary extends React.Component {
@@ -118,7 +117,7 @@ function App() {
                 <Route path="/scheduler" element={<SchedulerPage />} />
                 <Route path="/reply-tracking" element={<ReplyTrackingPage />} />
                 <Route path="/follow-ups" element={<FollowUpAutomationPage />} />
-                <Route path="/smart-import" element={<SmartExcelImportPage />} />
+                <Route path="/smart-import" element={<Navigate to="/email-verification" replace />} />
                 <Route path="/analytics" element={<AnalyticsPage />} />
                 <Route path="/history" element={<HistoryPage />} />
                 <Route path="/settings" element={<SettingsPage />} />

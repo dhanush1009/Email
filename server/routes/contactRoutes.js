@@ -12,7 +12,8 @@ import {
   deleteGroup,
   assignContactsToGroup,
   getCategoryStats,
-  getImportHistory
+  getImportHistory,
+  reactivateContacts
 } from '../controllers/contactController.js';
 import { authenticateJWT } from '../middleware/auth.js';
 import { uploadFile } from '../middleware/upload.js';
@@ -24,6 +25,7 @@ router.use(authenticateJWT);
 router.get('/', getContacts);
 router.post('/', createContact);
 router.post('/bulk-delete', bulkDelete);
+router.post('/reactivate', reactivateContacts);
 router.post('/import', uploadFile.single('file'), importContacts);
 
 router.get('/groups', getGroups);

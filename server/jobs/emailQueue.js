@@ -11,6 +11,7 @@ import { emailService, classifySmtpError, detectProviderProfile } from '../servi
 import { notificationService } from '../services/notificationService.js';
 import { personalizeContent, personalizeSubject, getRawTextContent, buildUnsubscribeUrl } from '../utils/personalize.js';
 import { generateSecureToken } from '../utils/crypto.js';
+import { escapeRegex } from '../utils/validators.js';
 
 const redisUrl = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
 let isRedisAvailable = false;
@@ -45,12 +46,17 @@ export const getQueueHealthStatus = () => ({
   lastError: lastRedisError || null
 });
 
+let quotaExceeded = false;
+let isShuttingDown = false;
+
 export const getRedisClient = () => (isRedisAvailable ? redisClient : null);
 
 export const closeQueueConnections = async () => {
-  try { await queueWorker?.close(); } catch (_) {}
+  isShuttingDown = true;
+  quotaExceeded = true;
+  try { await queueWorker?.close(true); } catch (_) {}
   try { await emailQueue?.close(); } catch (_) {}
-  try { redisClient?.disconnect(); } catch (_) {}
+  try { redisClient?.disconnect(false); } catch (_) {}
 };
 
 /**
@@ -122,29 +128,14 @@ export const recoverUnfinishedQueueJobs = async () => {
   }
 };
 
-// Initialize Redis & BullMQ Worker
-let quotaExceeded = false;
+// Initialize Redis & BullMQ Worker safely (only spin up Worker after Redis ping passes)
 try {
   const connection = new IORedis(redisUrl, {
     maxRetriesPerRequest: null,
     connectTimeout: 10000,
-    retryStrategy: (times) => (quotaExceeded ? null : Math.min(times * 1500, 15000))
+    retryStrategy: (times) => (quotaExceeded || isShuttingDown ? null : Math.min(times * 1500, 15000))
   });
   redisClient = connection;
-
-  connection.on('ready', () => {
-    const safeDisplay = redisUrl.replace(/:[^:@]+@/, ':****@');
-    console.log(`[BullMQ] Connected to Redis at ${safeDisplay}`);
-    isRedisAvailable = true;
-    lastRedisError = '';
-    setTimeout(() => {
-      recoverUnfinishedQueueJobs().catch(() => {});
-    }, 1500);
-  });
-
-  connection.on('close', () => {
-    isRedisAvailable = false;
-  });
 
   let lastRedisLogAt = 0;
   var markRedisUnavailable = (source, err) => {
@@ -161,8 +152,14 @@ try {
     if (/max requests limit exceeded|READONLY|NOPERM/i.test(msg)) {
       quotaExceeded = true;
       if (queueWorker) {
-        queueWorker.pause(true).catch(() => {});
-        queueWorker.close(true).catch(() => {});
+        const workerRef = queueWorker;
+        queueWorker = null;
+        workerRef.close(true).catch(() => {});
+      }
+      if (emailQueue) {
+        const queueRef = emailQueue;
+        emailQueue = null;
+        queueRef.close().catch(() => {});
       }
       if (redisClient) {
         try { redisClient.disconnect(false); } catch (_) {}
@@ -173,33 +170,64 @@ try {
 
   connection.on('error', (err) => handleRedisQuotaOrConnError('Redis', err));
 
-  emailQueue = new Queue('mailflow-bulk-email-queue', { connection });
-  emailQueue.on('error', (err) => handleRedisQuotaOrConnError('Queue', err));
+  connection.on('close', () => {
+    isRedisAvailable = false;
+  });
 
-  queueWorker = new Worker(
-    'mailflow-bulk-email-queue',
-    async (job) => {
-      const { campaignId, contactId, logId } = job.data;
-      const attempt = (job.attemptsMade || 0) + 1;
-      const maxAttempts = job.opts?.attempts || 4;
-      await processSingleEmail(campaignId, contactId, logId, { attempt, maxAttempts, isBullMq: true });
-    },
-    {
-      connection,
-      concurrency: 3,
-      drainDelay: 60, // Low idle polling overhead (~1/min instead of ~12/min) for Upstash free-tier quota
-      stalledInterval: 300000, // Check stalled jobs every 5 minutes to stay well under 500k req/month
-      limiter: {
-        max: 5, // Conservative global limiter per second (provider profile further enforces per-account quotas)
-        duration: 1000
-      }
+  connection.on('ready', async () => {
+    if (isShuttingDown || quotaExceeded) return;
+    try {
+      await connection.ping();
+    } catch (pingErr) {
+      handleRedisQuotaOrConnError('Ping', pingErr);
+      return;
     }
-  );
 
-  queueWorker.on('error', (err) => handleRedisQuotaOrConnError('Worker', err));
+    if (isShuttingDown || quotaExceeded) return;
 
-  queueWorker.on('failed', (job, err) => {
-    console.error(`[BullMQ Worker Job Failed] ${job?.id}:`, err.message);
+    const safeDisplay = redisUrl.replace(/:[^:@]+@/, ':****@');
+    console.log(`[BullMQ] Connected to Redis at ${safeDisplay}`);
+    isRedisAvailable = true;
+    lastRedisError = '';
+
+    if (!emailQueue) {
+      emailQueue = new Queue('mailflow-bulk-email-queue', { connection });
+      emailQueue.on('error', (err) => handleRedisQuotaOrConnError('Queue', err));
+    }
+
+    if (!queueWorker) {
+      queueWorker = new Worker(
+        'mailflow-bulk-email-queue',
+        async (job) => {
+          const { campaignId, contactId, logId } = job.data;
+          const attempt = (job.attemptsMade || 0) + 1;
+          const maxAttempts = job.opts?.attempts || 4;
+          await processSingleEmail(campaignId, contactId, logId, { attempt, maxAttempts, isBullMq: true });
+        },
+        {
+          connection,
+          concurrency: 3,
+          drainDelay: 60, // Low idle polling overhead (~1/min instead of ~12/min) for Upstash free-tier quota
+          stalledInterval: 300000, // Check stalled jobs every 5 minutes to stay well under 500k req/month
+          limiter: {
+            max: 5, // Conservative global limiter per second (provider profile further enforces per-account quotas)
+            duration: 1000
+          }
+        }
+      );
+
+      queueWorker.on('error', (err) => handleRedisQuotaOrConnError('Worker', err));
+
+      queueWorker.on('failed', (job, err) => {
+        console.error(`[BullMQ Worker Job Failed] ${job?.id}:`, err.message);
+      });
+    }
+
+    setTimeout(() => {
+      if (!isShuttingDown && !quotaExceeded && isRedisAvailable) {
+        recoverUnfinishedQueueJobs().catch(() => {});
+      }
+    }, 1500);
   });
 } catch (err) {
   lastRedisError = err.message;
@@ -514,10 +542,12 @@ export const processSingleEmail = async (
         $inc: { failedCount: 1 }
       });
 
-      // Auto-pause campaign on fatal authentication error so remaining recipients don't fail needlessly
-      if (classified.isAuthError) {
+      // Auto-pause campaign on fatal authentication error or sender daily sending limit so valid leads can be retried cleanly
+      if (classified.isAuthError || classified.isSenderLimit) {
         await Campaign.findByIdAndUpdate(campaignId, { status: 'paused' });
-        console.error(`[Campaign Auto-Paused] SMTP authentication error in campaign ${campaignId}: ${err.message}`);
+        console.error(
+          `[Campaign Auto-Paused] ${classified.isSenderLimit ? 'Sender daily limit reached' : 'SMTP authentication error'} in campaign ${campaignId}: ${err.message}`
+        );
       }
     }
 
@@ -636,17 +666,28 @@ export const dispatchCampaign = async (
       verificationStatus: { $nin: ['Invalid', 'Risky'] }
     };
 
-    if (campaign.recipientType === 'group' && campaign.group) {
-      contactQuery.group = campaign.group;
+    if (campaign.recipientType === 'group' && String(campaign.group || '').trim()) {
+      contactQuery.group = { $regex: new RegExp(`^${escapeRegex(String(campaign.group).trim())}$`, 'i') };
+    } else if (campaign.recipientType === 'category' && String(campaign.category || '').trim()) {
+      contactQuery.category = { $regex: new RegExp(`^${escapeRegex(String(campaign.category).trim())}$`, 'i') };
     }
 
     const contacts = await Contact.find(contactQuery);
 
     if (contacts.length === 0) {
-      campaign.status = 'completed';
-      campaign.completedAt = new Date();
-      await campaign.save();
-      return { dispatched: 0, message: 'No eligible contacts matched.' };
+      await Campaign.findOneAndUpdate(
+        { _id: campaign._id, dispatchLockId },
+        { $set: { status: rollbackStatus } }
+      );
+      const targetLabel =
+        campaign.recipientType === 'group' && campaign.group
+          ? `group "${campaign.group}"`
+          : campaign.recipientType === 'category' && campaign.category
+          ? `category "${campaign.category}"`
+          : 'your audience';
+      const noContactsErr = new Error(`No eligible contacts found in ${targetLabel}. Add or assign contacts first.`);
+      noContactsErr.statusCode = 400;
+      throw noContactsErr;
     }
 
     // Check global + per-user suppression list once in bulk
@@ -664,10 +705,13 @@ export const dispatchCampaign = async (
     await campaign.save();
 
     if (eligibleContacts.length === 0) {
-      campaign.status = 'completed';
-      campaign.completedAt = new Date();
-      await campaign.save();
-      return { dispatched: 0, message: 'All contacts in target audience are suppressed.' };
+      await Campaign.findOneAndUpdate(
+        { _id: campaign._id, dispatchLockId },
+        { $set: { status: rollbackStatus } }
+      );
+      const suppressedErr = new Error('All matching contacts in the selected audience are on the suppression list.');
+      suppressedErr.statusCode = 400;
+      throw suppressedErr;
     }
 
     const seenEmails = new Set();

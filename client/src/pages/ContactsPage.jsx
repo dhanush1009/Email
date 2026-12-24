@@ -137,7 +137,7 @@ const ContactsPage = () => {
       company: '',
       jobTitle: '',
       phone: '',
-      group: '',
+      group: selectedGroup !== 'All' ? selectedGroup : '',
       category: selectedCategory !== 'All' ? selectedCategory : 'Real Estate',
       tags: '',
       customFields: ''
@@ -697,9 +697,12 @@ const ContactsPage = () => {
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
                               Unsubscribed
                             </span>
-                          ) : c.isBounced ? (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                              Bounced
+                          ) : c.isBounced || c.isBlocked ? (
+                            <span
+                              className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-300"
+                              title={c.bounceReason || c.blockedReason || 'Previously bounced/blocked'}
+                            >
+                              {c.isBounced ? 'Bounced' : 'Blocked'}
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -735,6 +738,23 @@ const ContactsPage = () => {
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end gap-1">
+                          {(c.isBounced || c.isBlocked) && !c.isUnsubscribed && (
+                            <button
+                              onClick={async () => {
+                                try {
+                                  const res = await contactService.reactivateContacts([id]);
+                                  success(res.message || 'Contact reactivated for sending!');
+                                  loadData();
+                                } catch (err) {
+                                  error(err.response?.data?.message || 'Failed to reactivate contact.');
+                                }
+                              }}
+                              className="p-1.5 rounded-lg text-amber-600 hover:text-emerald-700 hover:bg-emerald-50 transition-colors"
+                              title="Clear bounce/block and reactivate contact for campaigns"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             onClick={() => handleReverifyContact(id)}
                             disabled={reverifyingId === id}
