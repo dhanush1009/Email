@@ -38,13 +38,27 @@ const checkCampaignCompletion = async (campaignId) => {
   }
 };
 
-export const getQueueHealthStatus = () => ({
-  redisConnected: isRedisAvailable,
-  queueInitialized: Boolean(emailQueue),
-  workerRunning: Boolean(queueWorker),
-  mode: isRedisAvailable ? 'bullmq-redis' : process.env.NODE_ENV === 'production' ? 'degraded-paused' : 'dev-in-memory',
-  lastError: lastRedisError || null
-});
+export const getQueueHealthStatus = () => {
+  const inMemoryFallbackEnabled =
+    process.env.NODE_ENV !== 'production' || process.env.ALLOW_IN_MEMORY_QUEUE_FALLBACK === 'true';
+
+  const mode = isRedisAvailable
+    ? 'bullmq-redis'
+    : process.env.NODE_ENV !== 'production'
+    ? 'dev-in-memory'
+    : process.env.ALLOW_IN_MEMORY_QUEUE_FALLBACK === 'true'
+    ? 'in-memory-fallback'
+    : 'degraded-paused';
+
+  return {
+    redisConnected: isRedisAvailable,
+    queueInitialized: Boolean(emailQueue),
+    workerRunning: Boolean(queueWorker),
+    fallbackEnabled: inMemoryFallbackEnabled,
+    mode,
+    lastError: lastRedisError || null
+  };
+};
 
 let quotaExceeded = false;
 let isShuttingDown = false;

@@ -18,6 +18,7 @@ import {
   ExternalLink
 } from 'lucide-react';
 import { campaignService } from '../services/campaignService';
+import { analyticsService } from '../services/analyticsService';
 import { useNotification } from '../context/NotificationContext';
 import { formatDate, formatNumber, formatPercent, getStatusBadgeClass } from '../utils/formatters';
 
@@ -26,6 +27,7 @@ const CampaignsPage = () => {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [systemHealth, setSystemHealth] = useState(null);
 
   const { success, error } = useNotification();
   const navigate = useNavigate();
@@ -33,12 +35,17 @@ const CampaignsPage = () => {
   const loadCampaigns = async () => {
     setLoading(true);
     try {
-      const res = await campaignService.getCampaigns({
-        search,
-        status: statusFilter !== 'all' ? statusFilter : undefined
-      });
+      const [res, healthRes] = await Promise.all([
+        campaignService.getCampaigns({
+          search,
+          status: statusFilter !== 'all' ? statusFilter : undefined
+        }),
+        analyticsService.getSystemHealth().catch(() => null)
+      ]);
+      if (healthRes) setSystemHealth(healthRes);
       setCampaigns(res.campaigns || []);
     } catch (err) {
+      console.error('[Campaigns] Failed to load campaigns:', err);
       error(err.response?.data?.message || 'Failed to load campaigns.');
     } finally {
       setLoading(false);
@@ -75,7 +82,8 @@ const CampaignsPage = () => {
       }
       loadCampaigns();
     } catch (err) {
-      error('Failed to change campaign state.');
+      console.error('[Campaigns] State change failed:', err.response?.data || err);
+      error(err.response?.data?.message || 'Failed to change campaign state.');
     }
   };
 
@@ -100,6 +108,18 @@ const CampaignsPage = () => {
           <span>New Campaign</span>
         </Link>
       </div>
+
+      {systemHealth?.redis?.mode === 'degraded-paused' && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-3">
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Email Queue Paused — Redis Disconnected on Backend</p>
+            <p className="mt-0.5 leading-relaxed">
+              Campaign sending is currently paused because Redis is offline or over its request quota on the backend. Configure a fresh <code>REDIS_URL</code> or set <code>ALLOW_IN_MEMORY_QUEUE_FALLBACK=true</code> in your backend environment variables.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Filter / Search Bar */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-card flex flex-col sm:flex-row items-center justify-between gap-3">

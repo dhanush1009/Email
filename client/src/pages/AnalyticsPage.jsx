@@ -13,7 +13,8 @@ import {
   Download,
   ArrowLeft,
   RefreshCw,
-  Clock
+  Clock,
+  AlertTriangle
 } from 'lucide-react';
 import StatCard from '../components/common/StatCard';
 import { analyticsService } from '../services/analyticsService';
@@ -44,19 +45,25 @@ const AnalyticsPage = () => {
   const [page, setPage] = useState(1);
   const [totalLogs, setTotalLogs] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [systemHealth, setSystemHealth] = useState(null);
   const { error } = useNotification();
 
   // Load campaigns list for campaign dropdown
   useEffect(() => {
     const fetchCampaigns = async () => {
       try {
-        const res = await campaignService.getCampaigns();
+        const [res, healthRes] = await Promise.all([
+          campaignService.getCampaigns(),
+          analyticsService.getSystemHealth().catch(() => null)
+        ]);
+        if (healthRes) setSystemHealth(healthRes);
         const list = res.campaigns || [];
         setCampaigns(list);
         if (!activeCampaignId && list.length > 0) {
           setActiveCampaignId(list[0]._id || list[0].id);
         }
       } catch (err) {
+        console.error('[Analytics] Failed to load campaigns:', err);
         error(err.response?.data?.message || 'Failed to load campaigns.');
       }
     };
@@ -83,6 +90,7 @@ const AnalyticsPage = () => {
       setRecipientLogs(logsRes.logs || []);
       setTotalLogs(logsRes.total || 0);
     } catch (err) {
+      console.error('[Analytics] Failed to load campaign analytics:', err);
       error(err.response?.data?.message || 'Failed to load campaign analytics.');
     } finally {
       setLoading(false);
@@ -156,16 +164,29 @@ const AnalyticsPage = () => {
         </div>
       </div>
 
-      {((stats?.pending || 0) > 0 || currentCampaign?.status === 'processing') && (
-        <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 font-semibold">
-            <Clock className="w-4 h-4 text-blue-600 animate-pulse" />
-            <span>
-              Sending in progress: {stats?.pending ?? 0} recipient(s) currently queued or connecting to mail server (auto-refreshing every 5s)...
-            </span>
+      {systemHealth?.redis?.mode === 'degraded-paused' && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-3">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Email Queue Paused — Redis Disconnected on Backend</p>
+            <p className="mt-0.5 leading-relaxed">
+              Your backend reported Redis is offline/quota-exceeded (<code>degraded-paused</code>), so queued emails cannot send right now. Update <code>REDIS_URL</code> or set <code>ALLOW_IN_MEMORY_QUEUE_FALLBACK=true</code> in your backend environment variables and redeploy.
+            </p>
           </div>
         </div>
       )}
+
+      {systemHealth?.redis?.mode !== 'degraded-paused' &&
+        ((stats?.pending || 0) > 0 || currentCampaign?.status === 'processing') && (
+          <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 font-semibold">
+              <Clock className="w-4 h-4 text-blue-600 animate-pulse" />
+              <span>
+                Sending in progress: {stats?.pending ?? 0} recipient(s) currently queued or connecting to mail server (auto-refreshing every 5s)...
+              </span>
+            </div>
+          </div>
+        )}
 
       {/* KPI Stats Grid (Requirement 11: Clear distinction between sent, accepted, delivered, and opened) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">

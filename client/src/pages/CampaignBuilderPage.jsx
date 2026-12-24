@@ -29,6 +29,7 @@ import TemplateSelectorModal from '../components/campaign/TemplateSelectorModal'
 import TestEmailModal from '../components/campaign/TestEmailModal';
 import { campaignService } from '../services/campaignService';
 import { contactService } from '../services/contactService';
+import { analyticsService } from '../services/analyticsService';
 import { useNotification } from '../context/NotificationContext';
 import { useAuth } from '../context/AuthContext';
 import { validatePersonalization, extractVariables } from '../utils/personalization';
@@ -85,6 +86,7 @@ const CampaignBuilderPage = () => {
   const [groups, setGroups] = useState([]);
   const [loading, setLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [systemHealth, setSystemHealth] = useState(null);
 
   const subjectInputRef = useRef(null);
   const bodyTextareaRef = useRef(null);
@@ -94,11 +96,13 @@ const CampaignBuilderPage = () => {
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const [contactsRes, groupsRes, catStatsRes] = await Promise.all([
+        const [contactsRes, groupsRes, catStatsRes, healthRes] = await Promise.all([
           contactService.getContacts({ limit: 200 }),
           contactService.getGroups(),
-          contactService.getCategoryStats().catch(() => null)
+          contactService.getCategoryStats().catch(() => null),
+          analyticsService.getSystemHealth().catch(() => null)
         ]);
+        if (healthRes) setSystemHealth(healthRes);
         setContacts(contactsRes.contacts || []);
         setGroups(groupsRes.groups || []);
         if (catStatsRes?.categoryCounts) {
@@ -390,6 +394,7 @@ const CampaignBuilderPage = () => {
 
       navigate('/campaigns');
     } catch (err) {
+      console.error('[CampaignBuilder] Launch campaign failed:', err.response?.data || err);
       error(err.response?.data?.message || 'Failed to launch campaign.');
     } finally {
       setIsSubmitting(false);
@@ -466,6 +471,18 @@ const CampaignBuilderPage = () => {
           </button>
         </div>
       </div>
+
+      {systemHealth?.redis?.mode === 'degraded-paused' && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+          <div className="text-xs text-rose-900 flex-1">
+            <p className="font-bold">Backend Queue Paused (Redis Disconnected)</p>
+            <p className="mt-0.5 leading-relaxed">
+              Campaign sending is paused on the backend because Redis is unreachable or over quota. Update <code>REDIS_URL</code> or set <code>ALLOW_IN_MEMORY_QUEUE_FALLBACK=true</code> on your backend server to send emails.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Personalization Validation Report Banner */}
       {personalizationCheck.warnings.length > 0 && (

@@ -85,6 +85,8 @@ app.get('/api/health', (req, res) => {
     redis: {
       connected: queueStatus.redisConnected,
       mode: queueStatus.mode,
+      fallbackEnabled: Boolean(queueStatus.fallbackEnabled),
+      dispatchPaused: queueStatus.mode === 'degraded-paused',
       lastError: queueStatus.lastError ? 'Connection issue detected' : null
     },
     scheduler: {
