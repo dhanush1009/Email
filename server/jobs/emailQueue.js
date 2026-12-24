@@ -13,7 +13,21 @@ import { personalizeContent, personalizeSubject, getRawTextContent, buildUnsubsc
 import { generateSecureToken } from '../utils/crypto.js';
 import { escapeRegex } from '../utils/validators.js';
 
-const redisUrl = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
+export const normalizeRedisUrl = (raw) => {
+  let val = String(raw || '').trim().replace(/^["']|["']$/g, '');
+  if (!val) return 'redis://127.0.0.1:6379';
+  const hasTlsFlag = /--tls\b/i.test(val);
+  const urlMatch = val.match(/rediss?:\/\/[^\s"']+/i);
+  if (urlMatch) {
+    val = urlMatch[0];
+  }
+  if (/^redis:\/\//i.test(val) && (hasTlsFlag || /\.upstash\.io\b/i.test(val))) {
+    val = val.replace(/^redis:\/\//i, 'rediss://');
+  }
+  return val;
+};
+
+const redisUrl = normalizeRedisUrl(process.env.REDIS_URL);
 let isRedisAvailable = false;
 let redisClient = null;
 let emailQueue = null;
@@ -188,6 +202,9 @@ try {
 
   connection.on('close', () => {
     isRedisAvailable = false;
+    if (!isShuttingDown && !lastRedisError) {
+      lastRedisError = 'Redis connection closed';
+    }
   });
 
   connection.on('ready', async () => {
