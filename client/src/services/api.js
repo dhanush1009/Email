@@ -1,6 +1,15 @@
 import axios from 'axios';
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
+const resolveApiBaseUrl = () => {
+  const configured = import.meta.env.VITE_API_BASE_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  if (import.meta.env.PROD && typeof window !== 'undefined' && window.location.hostname !== 'email.onvoroa.com') {
+    return 'https://email.onvoroa.com/api';
+  }
+  return '/api';
+};
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 const api = axios.create({
   baseURL: API_BASE_URL,
